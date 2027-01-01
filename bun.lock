@@ -61,6 +61,17 @@
         "typescript": "7.1.2",
       },
     },
+    "examples/django-postgres": {
+      "name": "tear-example-django-postgres",
+      "version": "0.1.0",
+      "dependencies": {
+        "@anomaly/tear": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/bun": "1.5.0",
+        "typescript": "7.1.2",
+      },
+    },
     "examples/fiber-race/host": {
       "name": "tear-example-fiber-race-host",
       "dependencies": {
@@ -1231,6 +1242,8 @@
     "tear-example-component-app": ["tear-example-component-app@workspace:examples/component-app"],
 
     "tear-example-db-gates-ts": ["tear-example-db-gates-ts@workspace:examples/db-gates-ts"],
+
+    "tear-example-django-postgres": ["tear-example-django-postgres@workspace:examples/django-postgres"],
 
     "tear-example-fiber-race-host": ["tear-example-fiber-race-host@workspace:examples/fiber-race/host"],
 
