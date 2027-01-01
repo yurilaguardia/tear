@@ -261,6 +261,31 @@ export interface WranglerConfig {
   readonly compatibilityFlags: readonly string[];
 }
 
+/** What tear follows the Worker's compatibility date for, with workerd's dates and flags (its `compatibility-date.capnp`). */
+const COMPATIBILITY = {
+  /** A WebSocket's `binaryType` starts as `"blob"`, not `"arraybuffer"`. */
+  blobMessages: { since: "2026-03-17", on: "websocket_standard_binary_type", off: "no_websocket_standard_binary_type" },
+  /** The platform answers the peer's close of a WebSocket the app holds with `accept()`; before, only the app did. */
+  autoReplyToClose: { since: "2026-04-07", on: "web_socket_auto_reply_to_close", off: "web_socket_manual_reply_to_close" },
+} as const;
+
+/** A date as workerd reads one: from 2000, and any day up to 31 in any month. */
+const DATE = /^[2-9]\d{3}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+/**
+ * Whether the Worker gets a behaviour: one of its flags says, or else its date does. Without a date
+ * it gets the newest, as with `wrangler dev` (`wrangler deploy` needs a date). A date in the future
+ * is fine, so a trial doesn't depend on the day it runs.
+ */
+export function compatible(config: Pick<WranglerConfig, "compatibilityDate" | "compatibilityFlags">, behaviour: keyof typeof COMPATIBILITY): boolean {
+  const { since, on, off } = COMPATIBILITY[behaviour];
+  const flags = config.compatibilityFlags;
+  const date = config.compatibilityDate ?? since;
+  if (!DATE.test(date)) throw new Error(`Invalid compatibility date: ${date}`);
+  if (flags.includes(on) && flags.includes(off)) throw new Error(`Compatibility flags are mutually contradictory: ${on} vs ${off}`);
+  return flags.includes(on) || (!flags.includes(off) && date >= since);
+}
+
 /**
  * Refuses a setting that is `null`, as Wrangler does: it can be left out, but not `null`. Only
  * values inside `vars` can be.

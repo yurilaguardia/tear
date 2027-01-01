@@ -99,7 +99,7 @@ import {
 import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
 import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
 import { Wire, bytesOf, errorMessage } from "./wire.ts";
-import { type WranglerConfig, duplicateBindingName, loadWrangler } from "./wrangler.ts";
+import { type WranglerConfig, compatible, duplicateBindingName, loadWrangler } from "./wrangler.ts";
 
 /** tear's layers for one Durable Object node. */
 export interface CloudflareEffectLayers {
@@ -266,6 +266,8 @@ interface SocketState {
    * (unless the handler closed it itself) once the handler is done, then the socket goes.
    */
   answering?: { readonly code: number; readonly reason: string };
+  /** The peer closed a live one that leaves the answer to the app (`halfOpen`): it's open until then. */
+  unanswered?: boolean;
 }
 
 /** Who holds WebSockets: a Durable Object, or the Worker (live ones only). */
@@ -559,6 +561,11 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   private async openTrial(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
     const cfg = this.wrangler;
+    // Refused flags or dates fail here, before there is a trial to close.
+    const socketDefaults = {
+      binaryType: compatible(cfg, "blobMessages") ? "blob" : "arraybuffer",
+      halfOpen: !compatible(cfg, "autoReplyToClose"),
+    } as const;
     for (const cls of Object.keys(this.opts.durableObjects ?? {})) {
       if (!(runtime instanceof EffectRuntimeAdapter)) throw new SystemFailure("defect", `class ${cls} is wired as Effect, which needs the effect() runtime`);
       if (!cfg.durableObjects.some((b) => b.className === cls)) throw new SystemFailure("defect", `class ${cls} is wired as Effect but has no binding`);
@@ -631,7 +638,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       qConn: 0,
     };
     this.trial = t;
-    installPlatformGlobals(() => t.clock.nowNs());
+    installPlatformGlobals(() => t.clock.nowNs(), socketDefaults);
     t.worker = this.newWire(t, this.workerNode);
     if (runtime instanceof EffectRuntimeAdapter) runtime.attach(this.workerNode);
     // T73 & #13: Enter the worker node context BEFORE evaluating opts.env(ctx) so Date/Math.random/crypto
@@ -809,10 +816,17 @@ export class CloudflarePlatform implements PlatformAdapter {
       t.worker.beginTurn();
       if (item === "timers") this.sendDelayed(t);
       else if (t.wsLinks.has(item.conn) && item.kind !== "request" && item.kind !== "ws-open") this.forward(t, item);
-      else if (item.kind === "request" || item.kind === "ws-open") await this.workerRequest(t, item);
+      else if (item.kind === "request" || item.kind === "ws-open") {
+        // A peer that closed its WebSocket and restarted counts its connections from the start again,
+        // and no reset says so: one still unanswered by this name was lost.
+        const lost = { ...item, kind: "reset", reason: "connection lost" } as const;
+        if (t.wsLinks.has(item.conn)) this.forward(t, lost);
+        else if (t.workerSockets.sockets.has(item.conn)) await this.workerSocketEvent(t, lost);
+        await this.workerRequest(t, item);
+      }
       else if (t.workerSockets.sockets.has(item.conn)) await this.workerSocketEvent(t, item);
       else if (item.kind === "enqueue") await this.consume(t, item);
-      else await t.runtime.run(node, () => t.worker.deliver(item), t.clock.nowNs());
+      else await this.wireDeliver(t, node, t.worker, item);
       await this.settleNode(t, node);
       t.worker.flush();
     } else {
@@ -859,7 +873,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       } else {
         // A response (or frame) on the object's own outbound connection: never gated. The wire
         // drops late traffic on a closed connection, which a past instance may have held.
-        await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
+        await this.wireDeliver(t, node, d.wire, item);
       }
       await this.settleNode(t, node);
       d.wire.flush();
@@ -994,10 +1008,13 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.writes.confirmed = d.writes.issued;
     // Held output is dropped with the writes it waited for; connections it would have opened never existed.
     d.wire.forget(d.held.filter((h) => h.m.kind === "request" || h.m.kind === "ws-open").map((h) => h.m.conn));
-    // A close the object sent that never left: the socket isn't closing after all.
+    // A close the object sent that never left: the socket isn't closing after all. One that's already
+    // gone (the close answered the peer's, or the object opened it) ends here: nothing else tells the peer.
     for (const h of d.held) {
-      const s = h.m.kind === "ws-close" ? d.sockets.get(h.m.conn) : undefined;
+      if (h.m.kind !== "ws-close") continue;
+      const s = d.sockets.get(h.m.conn);
       if (s !== undefined) s.closing = undefined;
+      else t.out.push({ ...h.m, code: 1006, reason });
     }
     d.held = [];
     // A close the peer began while webSocketClose ran still gets its answer: the handler is gone.
@@ -1742,6 +1759,11 @@ export class CloudflarePlatform implements PlatformAdapter {
         if (!o.sockets.has(conn) || s.closing === true) return;
         s.closing = true;
         this.sendFrom(t, o.name, { conn, from: o.name, to: peer, kind: "ws-close", code, reason });
+        if (s.unanswered !== true) return;
+        // The peer closed it first, so this answer ends it.
+        o.sockets.delete(conn);
+        o.wrappers.delete(conn);
+        if (o === t.workerSockets) t.socketEnded = true;
       },
     });
   }
@@ -1792,7 +1814,7 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   /** The platform answers a ping on an open socket; the app never sees it. */
   private answerPing(t: Trial, o: SocketOwner, s: SocketState, item: Extract<WireMessage, { kind: "ws-ping" }>): void {
-    if (item.from !== s.peer || s.closing === true || s.answering !== undefined) return;
+    if (item.from !== s.peer || s.closing === true || s.answering !== undefined || s.unanswered === true) return;
     this.sendFrom(t, o.name, { conn: s.conn, from: o.name, to: s.peer, kind: "ws-pong", ...(item.body === undefined ? {} : { body: item.body }) });
   }
 
@@ -1815,15 +1837,20 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (input === null) return;
     const ws = w.wrappers.get(s.conn)!;
     const threw = await this.liveSocketDispatch(t, w, s, input);
-    if (input.kind === "ws-message" && threw.length > 0) {
-      w.sockets.delete(s.conn);
-      w.wrappers.delete(s.conn);
+    if (threw.length > 0 && input.kind === "ws-message") {
       t.worker.markClosed(s.conn);
-      ws.readyState = 3;
-      if (s.closing !== true) t.out.push({ conn: s.conn, from: w.name, to: s.peer, kind: "reset", reason: errorMessage(threw[0]) });
-      await this.liveCall(t, w, "webSocketError", ws, () => ws.errored(threw[0]));
+      await this.endThrown(t, w, s, ws, threw[0]);
     }
     if (!w.sockets.has(s.conn)) t.socketEnded = true;
+  }
+
+  /** A live socket's listener threw `err`: its connection ends without a close, and it gets an `error` event. */
+  private async endThrown(t: Trial, o: SocketOwner, s: SocketState, ws: TearWebSocket, err: unknown): Promise<void> {
+    o.sockets.delete(s.conn);
+    o.wrappers.delete(s.conn);
+    ws.readyState = 3;
+    if (s.closing !== true) this.sendFrom(t, o.name, { conn: s.conn, from: o.name, to: s.peer, kind: "reset", reason: errorMessage(err) });
+    await this.liveCall(t, o, "webSocketError", ws, () => ws.errored(err));
   }
 
   /**
@@ -1835,22 +1862,52 @@ export class CloudflarePlatform implements PlatformAdapter {
   private async liveSocketDispatch(t: Trial, o: SocketOwner, s: SocketState, ev: SocketInput): Promise<unknown[]> {
     const ws = o.wrappers.get(s.conn);
     if (ws === undefined) return [];
+    // Once the peer closed it, only the app's answer is left. What can still come is that the connection
+    // was lost: the socket ends here, with no second event.
+    if (s.unanswered === true) {
+      o.sockets.delete(s.conn);
+      o.wrappers.delete(s.conn);
+      ws.readyState = 3;
+      return [];
+    }
     if (ev.kind === "ws-message") {
       const data = typeof ev.data === "string" ? { text: ev.data } : { bytes: Buffer.from(new Uint8Array(ev.data)).toString("base64") };
       return this.liveCall(t, o, "webSocketMessage", ws, () => ws.receive(data));
     }
     // The peer closed first: the socket stays the owner's while its listener runs, and the platform
     // answers for it if the listener doesn't (the handshake ends either way). A reply to the
-    // owner's own close, and a reset, end the socket here; nothing answers either.
-    if (ev.wasClean && s.closing !== true) s.answering = { code: ev.code, reason: ev.reason };
+    // owner's own close, and a lost connection (a reset, or 1006), end the socket here; nothing
+    // answers either. A `halfOpen` one is left to the app, whenever it answers, unless its listener throws.
+    const peerFirst = ev.wasClean && ev.code !== 1006 && s.closing !== true;
+    if (peerFirst && ws.halfOpen) s.unanswered = true;
+    else if (peerFirst) s.answering = { code: ev.code, reason: ev.reason };
     else {
       o.sockets.delete(s.conn);
       ws.readyState = 3;
     }
-    const threw = await this.liveCall(t, o, "webSocketClose", ws, () => ws.closed(ev.code, ev.reason, ev.wasClean));
+    const threw = await this.liveCall(t, o, "webSocketClose", ws, () => ws.closed(ev.code, ev.reason, ev.wasClean, s.unanswered));
     if (s.answering !== undefined) this.answerClose(t, o, s, ws);
-    else o.wrappers.delete(s.conn);
+    else if (s.unanswered !== true) o.wrappers.delete(s.conn);
+    else if (threw.length > 0) await this.endThrown(t, o, s, ws, threw[0]);
     return threw;
+  }
+
+  /**
+   * A message for `node`'s own outbound connection. What a listener of a stub's WebSocket throws, or
+   * rejects with later, fails the turn. Not once the app closed it: then a relay may pass on a
+   * message to a client that left, which throws on workerd too, without harm. That's recorded, as
+   * for a live socket.
+   */
+  private async wireDeliver(t: Trial, node: string, wire: Wire, item: WireMessage): Promise<void> {
+    const sock = wire.sockets.get(item.conn);
+    // The app may keep the socket, and with it this reporter, which mustn't keep a replaced wire.
+    const { failures } = wire;
+    if (sock !== undefined) {
+      const name = item.kind === "ws-message" ? "webSocketMessage" : "webSocketClose";
+      sock.end.reportListenerError =
+        sock.closedBy === "app" ? (err) => t.events.push({ node, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) }) : (err) => failures.push(err);
+    }
+    await t.runtime.run(node, wire.deliver.bind(wire, item), t.clock.nowNs());
   }
 
   /**
@@ -2277,6 +2334,8 @@ export class CloudflarePlatform implements PlatformAdapter {
   private maybeCut(t: Trial): boolean {
     if (t.cutAsked || t.inflight > 0 || t.waitUntil.size > 0 || t.worker.serving > 0 || t.workerSockets.sockets.size > 0) return false;
     const ended = t.socketEnded;
+    // On workerd the peer's answer to a close the Worker sent still gets there, so the cut waits for it.
+    if (ended && [...t.worker.sockets.values()].some((s) => s.closedBy === "app")) return false;
     t.socketEnded = false;
     const background = (ended && t.worker.holdsSockets) || t.worker.waiting > 0 || t.worker.streaming > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
     if (!background) return false;
@@ -2466,11 +2525,8 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private raiseFailures(t: Trial): void {
     for (const wire of [t.worker, ...[...t.dos.values()].map((d) => d.wire)]) {
-      const first = wire.failures.shift();
-      if (first !== undefined) {
-        wire.failures.length = 0;
-        throw first;
-      }
+      // A listener may have thrown `undefined`.
+      if (wire.failures.length > 0) throw wire.failures.splice(0)[0];
     }
     // A message stays tracked until its write is confirmed or lost: a transaction may roll back
     // turns after the message left.
