@@ -1,4 +1,4 @@
-//! Allocation checks for message bodies and node snapshots in system trials.
+//! Allocation checks for message bodies, node snapshots and driver state in system trials.
 
 use serde_json::{json, value::to_raw_value, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -343,6 +343,74 @@ fn driver_and_step_snapshots_follow_the_same_observations() {
         };
         assert_eq!(reported.as_ref(), Some(snapshot));
     }
+}
+
+// Act and reply omit state. Check can replace it with JSON null, so neither the
+// step nor the live view needs a copy of the large value returned at boot.
+fn driver_state_allocations(items: usize, replace: bool) -> usize {
+    let sys = SystemConfig::new([("app", vec!["app"])], std::iter::empty::<&str>());
+    let rc = SystemRunConfig::default();
+    let mut run = SystemStepper::new(&sys, &rc, 0);
+    let initial = json!(vec!["pending"; items]);
+    let mut before = None;
+    let mut replies = 0;
+    loop {
+        let need = match run.next() {
+            StepNext::Need(need) => need,
+            StepNext::Booted(boot) => {
+                assert_eq!(boot.state.as_ref(), Some(&initial));
+                run.send(StepCommand::Step {
+                    choice: 0,
+                    frame: None,
+                });
+                before = Some(ALLOCATIONS.with(Cell::get));
+                continue;
+            }
+            StepNext::Stepped(step) => {
+                let allocations = ALLOCATIONS.with(Cell::get) - before.unwrap();
+                assert!(step.failure.is_none(), "{:?}", step.failure);
+                assert_eq!(replies, 1);
+                let expected = Some(if replace { Value::Null } else { initial });
+                assert_eq!(step.step.state, expected);
+                assert_eq!(step.state, expected);
+                return allocations;
+            }
+            StepNext::Closed => panic!("expected one step"),
+        };
+        let mut driver = DriverReply::quiet(0);
+        match need {
+            SystemNeed::Open { .. } | SystemNeed::Settle { .. } | SystemNeed::Act { .. } => {
+                run.report(Ok(SystemAnswer::Host(HostReply::quiet())));
+                continue;
+            }
+            SystemNeed::DriverOpen { .. } => driver.state = Some(to_raw_value(&initial).unwrap()),
+            SystemNeed::DriverChoices { .. } => {
+                let choices = json!({ "choices": [{ "action": { "app": { "kind": "tick" } } }] });
+                driver.outcome = DriverReplyOutcome::Result(to_raw_value(&choices).unwrap());
+            }
+            SystemNeed::DriverAct { .. } => {
+                let send = json!({ "send": { "host": "app", "id": "app#1", "action": { "kind": "tick" } } });
+                let commands = json!({ "commands": [send] });
+                driver.outcome = DriverReplyOutcome::Result(to_raw_value(&commands).unwrap());
+            }
+            SystemNeed::DriverReply { .. } => replies += 1,
+            SystemNeed::DriverCheck { world } => {
+                if replace && world.step == 1 {
+                    driver.state = Some(to_raw_value(&Value::Null).unwrap());
+                }
+            }
+            other => panic!("unexpected need {other:?}"),
+        }
+        run.report(Ok(SystemAnswer::Driver(driver)));
+    }
+}
+
+#[test]
+fn a_step_does_not_copy_the_driver_state_it_replaces() {
+    driver_state_allocations(1, false);
+    let small = driver_state_allocations(1, true);
+    let large = driver_state_allocations(256, true);
+    assert!(large <= small + 8, "{small} vs {large} allocations");
 }
 
 #[test]

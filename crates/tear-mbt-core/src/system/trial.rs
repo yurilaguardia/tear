@@ -758,6 +758,13 @@ impl<'a> Trial<'a> {
         }
     }
 
+    // A reply can omit state. Keep the last value in place until the driver supplies another.
+    fn update_driver_state(&mut self, driver: &DriverReply) {
+        if let Some(state) = raw_value(&driver.state) {
+            self.driver_state = Some(state);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_masked(
         &mut self,
@@ -766,10 +773,12 @@ impl<'a> Trial<'a> {
         tag: String,
         route: String,
         reply: Option<Value>,
-        state: Option<Value>,
+        driver: &DriverReply,
         snapshots: Map<String, Value>,
         frame: &mut StepFrame,
     ) -> Result<Map<String, Value>, Fail> {
+        // A masked step records its own state without changing the trial's state.
+        let state = raw_value(&driver.state).or_else(|| self.driver_state.clone());
         self.record(frame);
         let start_ns = self.fabric.now;
         let events = std::mem::take(&mut self.events);
@@ -885,7 +894,7 @@ impl<'a> Trial<'a> {
             )
             .await?;
         if let Some(failure) = self.driver_failure("act", &tag, Some(index), &acted) {
-            self.driver_state = raw_value(&acted.state).or(self.driver_state.clone());
+            self.update_driver_state(&acted);
             return Err(Box::new(failure));
         }
         if self.masked_clean {
@@ -895,7 +904,7 @@ impl<'a> Trial<'a> {
                 tag.clone(),
                 route.clone(),
                 None,
-                raw_value(&acted.state).or(self.driver_state.clone()),
+                &acted,
                 snapshots.clone(),
                 frame,
             );
@@ -918,7 +927,7 @@ impl<'a> Trial<'a> {
                 })
             })?
             .commands;
-        self.driver_state = raw_value(&acted.state).or(self.driver_state.clone());
+        self.update_driver_state(&acted);
         let mut service_step = None;
         for command in &commands {
             if let Some(export) = self.perform_command(command, index, &tag).await? {
@@ -947,7 +956,7 @@ impl<'a> Trial<'a> {
                 .await?;
             if let Some(failure) = self.reply_failure(index, &sent, &answer) {
                 self.record_failures(&failure);
-                self.driver_state = raw_value(&answer.state).or(self.driver_state.clone());
+                self.update_driver_state(&answer);
                 return Err(Box::new(failure));
             }
             if self.masked_clean {
@@ -957,12 +966,12 @@ impl<'a> Trial<'a> {
                     tag.clone(),
                     route.clone(),
                     reply.clone(),
-                    raw_value(&answer.state).or(self.driver_state.clone()),
+                    &answer,
                     snapshots,
                     frame,
                 );
             }
-            self.driver_state = raw_value(&answer.state).or(self.driver_state.clone());
+            self.update_driver_state(&answer);
         }
         let checked = self
             .ask_driver("check", SystemNeed::DriverCheck { world })
@@ -972,7 +981,7 @@ impl<'a> Trial<'a> {
         self.pending_check = Some((index, clean));
         if let Some(failure) = self.driver_failure("check", "check", Some(index), &checked) {
             self.record_failures(&failure);
-            self.driver_state = raw_value(&checked.state).or(self.driver_state.clone());
+            self.update_driver_state(&checked);
             return Err(Box::new(failure));
         }
         if self.masked_clean {
@@ -982,13 +991,13 @@ impl<'a> Trial<'a> {
                 tag.clone(),
                 route.clone(),
                 reply.clone(),
-                raw_value(&checked.state).or(self.driver_state.clone()),
+                &checked,
                 snapshots,
                 frame,
             );
         }
-        let state = raw_value(&checked.state).or(self.driver_state.clone());
-        self.driver_state = state.clone();
+        self.update_driver_state(&checked);
+        let state = self.driver_state.clone();
         if let Some(export) = &mut self.step_export {
             export.reply = reply.clone();
             export.state = state.clone();
@@ -1691,7 +1700,7 @@ impl<'a> Trial<'a> {
         if let Some(failure) = self.driver_failure("check", "check", None, &checked) {
             return Err(Box::new(failure));
         }
-        self.driver_state = raw_value(&checked.state).or(self.driver_state.clone());
+        self.update_driver_state(&checked);
         if self.masked_clean {
             return Ok(snapshots);
         }
