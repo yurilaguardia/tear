@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -493,9 +493,15 @@ class ScopedFailureFile:
         self._visible = [row for row in all_rows if self._owns(row)]
         return [row.entry for row in self._visible]
 
-    def save(self, entries: Sequence[FailureDbEntry]) -> str | None:
+    def save(
+        self,
+        entries: Sequence[FailureDbEntry],
+        *,
+        retained_tokens: Collection[tuple[str, str]] = (),
+    ) -> str | None:
         if self._file.path is None:
             return None
+        retained_set = frozenset(retained_tokens)
         remaining = list(self._visible)
         updates: list[_SavedRow] = []
         for e in entries:
@@ -539,6 +545,13 @@ class ScopedFailureFile:
                 kept.append(row)
 
             for u in updates:
+                if any(
+                    self._owns(old)
+                    and old.entry.test_id == u.entry.test_id
+                    and old.entry.token == u.entry.token
+                    for old in kept
+                ):
+                    continue
                 idx = next(
                     (
                         i
@@ -546,6 +559,7 @@ class ScopedFailureFile:
                         if old.has_test_file
                         and self._owns(old)
                         and old.entry.origin == u.entry.origin
+                        and (old.entry.test_id, old.entry.token) not in retained_set
                     ),
                     -1,
                 )

@@ -1059,6 +1059,132 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
             self.assertEqual(len(tr8_fix), 3, tr8_fix)  # 1 saved replay + 2 explore runs
             self.assertEqual(len(list(fdir_r8.glob("*.jsonl"))), 0)
 
+    def test_unittest_subtest_incomplete_and_new_same_origin_both_saved(self) -> None:
+        import json
+        from tear_pbt._core import token_decode
+
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-same-origin-") as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "test_same_origin.py").write_text(
+                "import os, unittest\n"
+                "from tear_pbt import gen, given\n"
+                "\n"
+                "class TestInvoice(unittest.TestCase):\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_price(self, quantity: int) -> None:\n"
+                "        local_bug = int(os.environ.get('LOCAL_BUG', '98'))\n"
+                "        remote_bug = int(os.environ.get('REMOTE_BUG', '42'))\n"
+                "        for shop, bug in (('local', local_bug), ('remote', remote_bug)):\n"
+                "            with self.subTest(shop=shop):\n"
+                "                if shop == 'remote' and os.environ.get('OFF') == '1':\n"
+                "                    self.skipTest('remote offline')\n"
+                "                if os.environ.get(f'FIX_{shop.upper()}') != '1':\n"
+                "                    self.assertNotEqual(quantity, bug)\n",
+                encoding="utf-8",
+            )
+
+            def _saved_values(fdir: Path) -> list[int]:
+                vals: list[int] = []
+                for path in sorted(fdir.glob("*.jsonl")):
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        row = json.loads(line)
+                        vals.append(token_decode(row["token"]).tape.atoms[0].value)
+                return sorted(vals)
+
+            # Case A: remote saved at 42 (smaller), then remote offline -> local fails at 98 (larger).
+            # Both 42 and 98 MUST be saved; next offline run must still fail on 98; fixing local + re-enabling remote fails on 42; fixing both prunes both!
+            fdir_a = tmp_path / "db_a"
+            r1 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_a), "PBT_SEED": "49", "PBT_MAX_RUNS": "1"},
+            )
+            self.assertNotEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertEqual(_saved_values(fdir_a), [42])
+
+            r2 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_a), "PBT_SEED": "1", "PBT_MAX_RUNS": "1", "OFF": "1"},
+            )
+            self.assertNotEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertEqual(_saved_values(fdir_a), [42, 98], "Both retained 42 and new 98 must be saved")
+
+            r3 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_a), "PBT_SEED": "49", "PBT_MAX_RUNS": "1", "OFF": "1"},
+            )
+            self.assertNotEqual(r3.returncode, 0, f"Offline run missed saved 98:\n{r3.stdout + r3.stderr}")
+            self.assertEqual(_saved_values(fdir_a), [42, 98])
+
+            r4 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_a), "PBT_SEED": "1", "PBT_MAX_RUNS": "1", "FIX_LOCAL": "1"},
+            )
+            self.assertNotEqual(r4.returncode, 0, f"Re-enabled run missed saved 42:\n{r4.stdout + r4.stderr}")
+
+            r5 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={
+                    "PBT_FAILURE_DIR": str(fdir_a),
+                    "PBT_SEED": "1",
+                    "PBT_MAX_RUNS": "1",
+                    "FIX_LOCAL": "1",
+                    "FIX_REMOTE": "1",
+                },
+            )
+            self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
+            self.assertEqual(_saved_values(fdir_a), [])
+
+            # Case B (reversed sizes): remote saved at 98 (larger), then remote offline -> local fails at 42 (smaller).
+            # Simpler 42 must NOT overwrite retained incomplete 98; both must remain saved!
+            fdir_b = tmp_path / "db_b"
+            b1 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={
+                    "PBT_FAILURE_DIR": str(fdir_b),
+                    "PBT_SEED": "1",
+                    "PBT_MAX_RUNS": "1",
+                    "LOCAL_BUG": "42",
+                    "REMOTE_BUG": "98",
+                },
+            )
+            self.assertNotEqual(b1.returncode, 0, b1.stdout + b1.stderr)
+            self.assertEqual(_saved_values(fdir_b), [98])
+
+            b2 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={
+                    "PBT_FAILURE_DIR": str(fdir_b),
+                    "PBT_SEED": "49",
+                    "PBT_MAX_RUNS": "1",
+                    "OFF": "1",
+                    "LOCAL_BUG": "42",
+                    "REMOTE_BUG": "98",
+                },
+            )
+            self.assertNotEqual(b2.returncode, 0, b2.stdout + b2.stderr)
+            self.assertEqual(_saved_values(fdir_b), [42, 98], "Newer 42 must not overwrite retained incomplete 98")
+
+            b3 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={
+                    "PBT_FAILURE_DIR": str(fdir_b),
+                    "PBT_SEED": "49",
+                    "PBT_MAX_RUNS": "1",
+                    "FIX_LOCAL": "1",
+                    "LOCAL_BUG": "42",
+                    "REMOTE_BUG": "98",
+                },
+            )
+            self.assertNotEqual(b3.returncode, 0, f"Re-enabled run missed saved 98:\n{b3.stdout + b3.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

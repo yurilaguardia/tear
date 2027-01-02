@@ -75,7 +75,9 @@ On failure, `PropertyFailureError` and `HealthCheckError` (both subclasses of `P
 ## Known Limits
 
 - **Duplicate module suffix under non-importable `unittest discover -s`:** when discovery runs against a non-importable directory containing two files with the exact same basename, test class name, and method name in nested subfolders (e.g. `tests/test_orders.py` and `tests/europe/test_orders.py`), `unittest`'s `-k '*<test_id>'` filter can match both owners. Replaying a file found only by non-importable discovery requires both `PYTHONPATH=<dir>` and the exact dotted target (e.g. `PYTHONPATH=tests PBT_REPLAY=<token> python3 -m unittest test_orders.TestOrder.test_price`).
-- **`assume(...)` inside `self.subTest(...)`:** call `assume(...)` before entering `with self.subTest(...)`, not inside it, because `unittest.TestCase.subTest` catches exceptions raised inside the block.
+- **`assume(...)` with `self.subTest(...)`:** call `assume(...)` before the first `with self.subTest(...)`, not inside it (because `unittest.TestCase.subTest` catches exceptions raised inside the block) and not after a skipped `subTest` (a late `assume` overrides incomplete-trial retention).
+- **Sole skipped `self.subTest(...)` with outside checks:** if every reported `subTest` skips on every input, the runner reports the test as skipped even though checks outside those groups ran on every input (and still fail if broken); put the required check in its own `subTest` if you need a passing group recorded.
+- **Skipped `@xfail_example`:** pinned expected failures (`@xfail_example`) should target checks guaranteed to run; skipping the only check inside an `@xfail_example` via `subTest` is reported by the core as `UnexpectedPass`.
 - **`pytest` 8 without a subtest plugin:** `pytest` 8 alone does not isolate `unittest.TestCase.subTest` blocks; use standalone `unittest`, `pytest` 9+, or `pytest` 8 with `pytest-subtests`.
 - **Pre-upgrade regular-file `.jsonl.lock`:** lock files use atomic lock directories; if an interrupted writer from an earlier version left behind a stale regular `.jsonl.lock` file, remove that stale file once after confirming no writer is running.
 

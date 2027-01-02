@@ -716,13 +716,18 @@ class _PropertyDriver:
                     run.report_failures(entries)
                 elif isinstance(need, NeedSaveFailures):
                     entries_to_save = list(need.entries)
+                    retained_tokens: set[tuple[str, str]] = set()
                     if self._retained_phase2:
                         present = {(e.test_id, e.token) for e in entries_to_save}
                         for retained in self._retained_phase2:
-                            if (retained.test_id, retained.token) not in present:
+                            key = (retained.test_id, retained.token)
+                            retained_tokens.add(key)
+                            if key not in present:
                                 entries_to_save.append(retained)
-                                present.add((retained.test_id, retained.token))
-                    run.report_saved(self._file.save(entries_to_save))
+                                present.add(key)
+                    run.report_saved(
+                        self._file.save(entries_to_save, retained_tokens=retained_tokens)
+                    )
                 elif isinstance(need, NeedTimestamp):
                     iso = (
                         datetime.now(timezone.utc)
