@@ -15,7 +15,7 @@ All four Python distributions track `crates/tear-cli/Cargo.toml` in lockstep (cu
 
 Users who want the complete Python workflow install `tear` (`pip install tear` or `uv add tear`) and get property testing, the host helper, and the `tear` CLI at the exact same version. Users who only want property-based testing under `pytest` or `unittest` install `tear-pbt` alone without pulling the CLI binary, and remote hosts that dial into an external `tear` runner install `tear-host` alone on any OS or architecture.
 
-This mirrors the split in `npm/scripts/stage-release.ts` (top-level meta-package pinning exact versions of platform CLI packages, checked against `crates/tear-cli/Cargo.toml`), adapted to Python's wheel tags and pure-vs-platform distribution model.
+This follows the split in `npm/scripts/stage-release.ts` (top-level meta-package pinning exact versions of platform CLI packages, checked against `crates/tear-cli/Cargo.toml`), adapted to Python's wheel tags and pure-vs-platform distribution model.
 
 ## 2. How the `tear` CLI reaches Python users
 
