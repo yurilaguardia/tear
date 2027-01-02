@@ -120,13 +120,7 @@ fn folder_targets(path: &Path) -> CliResult<Vec<Target>> {
 
 fn target_of(path: &Path) -> CliResult<Target> {
     if path.is_dir() {
-        if is_crate_target(path) {
-            return Ok(Target::Crate(path.join("Cargo.toml")));
-        }
-        return Err(crate::output::CliError::new(format!(
-            "{}: not a test, a system or a Rust crate (it has no Cargo.toml depending on tear-host)",
-            path.display()
-        )));
+        return Ok(Target::Crate(path.join("Cargo.toml")));
     }
     let name = path
         .file_name()
@@ -242,8 +236,7 @@ fn find_python_files(dir: &Path, depth: usize, out: &mut Vec<Target>) {
             let name = raw_name.to_string_lossy();
             let skip = skipped_dir(&name)
                 || matches!(name.as_ref(), "__pycache__" | "venv")
-                || name.ends_with(".egg-info")
-                || is_python_env_dir(&path);
+                || name.ends_with(".egg-info");
             if depth > 0 && !skip {
                 find_python_files(&path, depth - 1, out);
             }

@@ -64,12 +64,30 @@ pub fn check_python_setup() -> Result<PathBuf, String> {
     let out = Command::new(&py)
         .args(["-c", "import tear_host"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| format!("can't run Python ({}): {e}", py.display()))?;
-    if !out.status.success() && is_missing_tear_host(&String::from_utf8_lossy(&out.stderr)) {
-        return Err(missing_tear_host_msg(&py));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_missing_tear_host(&stderr) {
+            return Err(missing_tear_host_msg(&py));
+        }
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        } else {
+            detail.to_owned()
+        };
+        return Err(if detail.is_empty() {
+            format!(
+                "can't run Python ({}): exited with {}",
+                py.display(),
+                out.status
+            )
+        } else {
+            format!("can't run Python ({}): {detail}", py.display())
+        });
     }
     Ok(py)
 }

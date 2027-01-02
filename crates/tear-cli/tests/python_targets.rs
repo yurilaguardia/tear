@@ -337,6 +337,218 @@ fn rule2_missing_python_setup_never_stops_other_tests() {
 }
 
 #[test]
+fn rule2_test_filter_skips_discovered_python_when_found_elsewhere() {
+    let (p, bin, src) = (Project::new(), tear_bin(), py_src());
+    let sentinel = p.path().join("broken_started.txt");
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    p.install(
+        "broken.tear.py",
+        &format!(
+            "from pathlib import Path\nPath({:?}).write_text('x')\nraise RuntimeError('broken py')\n",
+            sentinel.to_string_lossy()
+        ),
+    );
+    let rep = run_py(
+        p.path(),
+        &["test", "--test", "counter-ts", "--runs", "1"],
+        &[],
+        0,
+    );
+    assert_eq!(rep["testId"], "counter-ts");
+    assert!(rep.get("skipped").is_none());
+    assert!(!sentinel.exists());
+
+    // An explicit Python file is still always looked into.
+    let explicit = run(
+        &bin,
+        p.path(),
+        &[
+            "test",
+            "broken.tear.py",
+            "counter.tear.ts",
+            "--test",
+            "counter-ts",
+        ],
+        &[("PYTHONPATH", src.as_os_str())],
+    );
+    assert_eq!(explicit.status.code(), Some(3));
+    assert!(said(&explicit).contains("broken py"));
+
+    // Same id in both languages: discovered Python is not started; explicit Python runs both.
+    let same = Project::new();
+    let py_ran = same.path().join("py_ran.txt");
+    same.install(
+        "shared.tear.ts",
+        &fixtures::COUNTER.replace("counter-ts", "shared-id"),
+    );
+    same.install(
+        "shared.tear.py",
+        &format!(
+            "from pathlib import Path\nPath({:?}).write_text('x')\n{PY_COUNTER}",
+            py_ran.to_string_lossy()
+        ),
+    );
+    let id_env = [("IDS", OsStr::new("shared-id"))];
+    let disc = run_py(
+        same.path(),
+        &["test", "--test", "shared-id", "--runs", "1"],
+        &id_env,
+        0,
+    );
+    assert_eq!(disc["testId"], "shared-id");
+    assert!(disc["target"].as_str().unwrap().ends_with("shared.tear.ts"));
+    assert!(disc.get("tests").is_none());
+    assert!(!py_ran.exists());
+
+    let both = run_py(
+        same.path(),
+        &[
+            "test",
+            "shared.tear.ts",
+            "shared.tear.py",
+            "--test",
+            "shared-id",
+            "--runs",
+            "1",
+        ],
+        &id_env,
+        0,
+    );
+    assert_eq!(both["tests"].as_array().unwrap().len(), 2);
+    assert!(py_ran.exists());
+
+    // Several ids of which one is only in Python: Python is queried only for the missing id.
+    let multi = Project::new();
+    multi.install(
+        "shared.tear.ts",
+        &fixtures::COUNTER.replace("counter-ts", "shared-id"),
+    );
+    multi.install("multi.tear.py", PY_COUNTER);
+    let mix = run_py(
+        multi.path(),
+        &[
+            "test",
+            "--test",
+            "shared-id",
+            "--test",
+            "py-only",
+            "--runs",
+            "1",
+        ],
+        &[("IDS", OsStr::new("shared-id,py-only"))],
+        0,
+    );
+    let tests = mix["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2, "{mix}");
+    let pairs: BTreeSet<(&str, bool)> = tests
+        .iter()
+        .map(|t| {
+            (
+                t["test"].as_str().unwrap(),
+                t["report"]["target"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(".tear.py"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        BTreeSet::from([("shared-id", false), ("py-only", true)])
+    );
+
+    // Requesting a Python-only id without tear_host still errors and names the skipped file.
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tmp.path().join("empty");
+    create_venv(&empty, false);
+    let miss = run(
+        &bin,
+        multi.path(),
+        &[
+            "test",
+            "--test",
+            "shared-id",
+            "--test",
+            "py-only",
+            "--runs",
+            "1",
+        ],
+        &[("VIRTUAL_ENV", empty.as_os_str())],
+    );
+    assert_eq!(miss.status.code(), Some(3));
+    assert!(said(&miss).contains("py-only") && said(&miss).contains("tear_host"));
+}
+
+#[test]
+fn rule2_unusable_python_shim_skips_discovered_python() {
+    let (p, bin, tmp) = (Project::new(), tear_bin(), tempfile::tempdir().unwrap());
+    let sentinel = p.path().join("started.txt");
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    p.install(
+        "counter.tear.py",
+        &format!(
+            "from pathlib import Path\nPath({:?}).write_text('x')\n{PY_COUNTER}",
+            sentinel.to_string_lossy()
+        ),
+    );
+    let shim_dir = tmp.path().join("shims");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let real_bun = String::from_utf8(
+        Command::new("which")
+            .arg(support::bun())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    symlink(real_bun.trim(), shim_dir.join("bun")).unwrap();
+    let shim_py = shim_dir.join("python3");
+    std::fs::write(
+        &shim_py,
+        "#!/bin/sh\necho 'pyenv: python3: command not found' >&2\nexit 127\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shim_env = [("PATH", shim_dir.as_os_str())];
+
+    let rep = run_json(&bin, p.path(), &["test", "--runs", "1"], &shim_env, 0);
+    assert_eq!(rep["testId"], "counter-ts");
+    assert_eq!(rep["status"], "pass");
+    assert_eq!(rep["skipped"][0]["target"], "counter.tear.py");
+    assert!(rep["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("pyenv: python3: command not found"));
+    assert!(!sentinel.exists());
+
+    let human = run(&bin, p.path(), &["test", "--runs", "1"], &shim_env);
+    assert_eq!(human.status.code(), Some(0));
+    let out = said(&human);
+    assert!(
+        out.contains("skipped Python tests:") && out.contains("pyenv: python3: command not found")
+    );
+
+    let fail = run_json(
+        &bin,
+        p.path(),
+        &["test", "--plant-bug", "--runs", "20"],
+        &shim_env,
+        1,
+    );
+    assert_eq!(fail["skipped"][0]["target"], "counter.tear.py");
+
+    let direct = run(&bin, p.path(), &["test", "counter.tear.py"], &shim_env);
+    assert_eq!(direct.status.code(), Some(3));
+    assert!(said(&direct).contains("pyenv: python3: command not found"));
+
+    let py_only = Project::new();
+    py_only.install("only/counter.tear.py", PY_COUNTER);
+    let only_err = run(&bin, py_only.path(), &["test", "only"], &shim_env);
+    assert_eq!(only_err.status.code(), Some(3));
+    assert!(said(&only_err).contains("pyenv: python3: command not found"));
+}
+
+#[test]
 fn rule3_row1_tear_python() {
     let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
     p.install("env.tear.py", PY_COUNTER);

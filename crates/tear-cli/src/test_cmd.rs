@@ -229,16 +229,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     let (plans, skipped) = plans_for(&targets, &selection.tests, &opts)?;
     if plans.is_empty() {
         if let Some(first) = skipped.first() {
-            return Err(CliError::new(if selection.tests.is_empty() {
-                format!("{}: {}", first.target, first.reason)
-            } else {
-                format!(
-                    "no tests matched {} (skipped {}: {})",
-                    selection.tests.join(", "),
-                    first.target,
-                    first.reason
-                )
-            }));
+            return Err(CliError::new(format!("{}: {}", first.target, first.reason)));
         }
         return Err(CliError::new(format!(
             "no tests matched {}",
@@ -791,8 +782,8 @@ fn plans_for(
 ) -> CliResult<(Vec<Plan>, Vec<SkippedTarget>)> {
     let mut plans = Vec::new();
     let mut skipped = Vec::new();
+    let mut discovered_py = Vec::new();
     let mut resolver = MbtCliResolver::new(&opts.conditions);
-    let mut py_setup: Option<Result<PathBuf, String>> = None;
     for target in targets {
         match target {
             Target::TestFile(file) => {
@@ -830,44 +821,17 @@ fn plans_for(
                     }
                 }
             }
-            Target::Python { path, explicit } => {
-                python_host::validate_utf8_path(path)?;
-                let cached = if *explicit {
-                    None
-                } else {
-                    match py_setup.get_or_insert_with(python_host::check_python_setup) {
-                        Ok(py) => Some(py.as_path()),
-                        Err(reason) => {
-                            skipped.push(SkippedTarget {
-                                target: python_host::display_python_path(path),
-                                reason: reason.clone(),
-                            });
-                            continue;
-                        }
-                    }
-                };
-                let host = PythonHost::load(path, cached)?;
-                let mut single = SingleTest::process(host.command.clone())
-                    .with_no_namespaces(opts.no_namespaces);
-                let described = test_targets::describe(single.host_mut())
-                    .map_err(|e| host.describe_error(e))?;
-                if described.is_empty() {
-                    return Err(CliError::new(format!(
-                        "{}: no tests found (call serve_tests(...))",
-                        host.display
-                    )));
-                }
-                for test in select(&described, filters) {
-                    plans.push(Plan {
-                        id: test.id.clone(),
-                        target: shell_word(&host.display),
-                        kind: PlanKind::Python {
-                            command: host.command.clone(),
-                            display: host.display.clone(),
-                            test,
-                        },
-                    });
-                }
+            Target::Python {
+                path,
+                explicit: true,
+            } => {
+                load_python_plans(path, None, filters, opts, &mut plans)?;
+            }
+            Target::Python {
+                path,
+                explicit: false,
+            } => {
+                discovered_py.push(path.as_path());
             }
             Target::HostCommand(command) => {
                 let mut single = SingleTest::process(test_targets::host_command(command)?)
@@ -896,14 +860,74 @@ fn plans_for(
             }
         }
     }
-    if !filters.is_empty() && (!plans.is_empty() || skipped.is_empty()) {
+    if !discovered_py.is_empty() {
+        let missing: Vec<String> = filters
+            .iter()
+            .filter(|f| !plans.iter().any(|p| &p.id == *f))
+            .cloned()
+            .collect();
+        if filters.is_empty() || !missing.is_empty() {
+            let py_filters = if filters.is_empty() {
+                filters
+            } else {
+                &missing
+            };
+            let mut py_setup: Option<Result<PathBuf, String>> = None;
+            for path in discovered_py {
+                python_host::validate_utf8_path(path)?;
+                match py_setup.get_or_insert_with(python_host::check_python_setup) {
+                    Ok(py) => load_python_plans(path, Some(py), py_filters, opts, &mut plans)?,
+                    Err(reason) => skipped.push(SkippedTarget {
+                        target: python_host::display_python_path(path),
+                        reason: reason.clone(),
+                    }),
+                }
+            }
+        }
+    }
+    if !filters.is_empty() {
         for f in filters {
             if !plans.iter().any(|p| &p.id == f) {
-                return Err(CliError::new(format!("no test {f:?} found")));
+                return Err(CliError::new(match skipped.first() {
+                    Some(s) => format!("no test {f:?} found (skipped {}: {})", s.target, s.reason),
+                    None => format!("no test {f:?} found"),
+                }));
             }
         }
     }
     Ok((plans, skipped))
+}
+
+fn load_python_plans(
+    path: &std::path::Path,
+    cached: Option<&std::path::Path>,
+    filters: &[String],
+    opts: &Opts,
+    plans: &mut Vec<Plan>,
+) -> CliResult<()> {
+    let host = PythonHost::load(path, cached)?;
+    let mut single =
+        SingleTest::process(host.command.clone()).with_no_namespaces(opts.no_namespaces);
+    let described =
+        test_targets::describe(single.host_mut()).map_err(|e| host.describe_error(e))?;
+    if described.is_empty() {
+        return Err(CliError::new(format!(
+            "{}: no tests found (call serve_tests(...))",
+            host.display
+        )));
+    }
+    for test in select(&described, filters) {
+        plans.push(Plan {
+            id: test.id.clone(),
+            target: shell_word(&host.display),
+            kind: PlanKind::Python {
+                command: host.command.clone(),
+                display: host.display.clone(),
+                test,
+            },
+        });
+    }
+    Ok(())
 }
 
 fn with_skipped(out: Outcome, skipped: &[SkippedTarget]) -> Outcome {
