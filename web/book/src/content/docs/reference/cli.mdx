@@ -13,7 +13,7 @@ tear <COMMAND> [OPTIONS]
 
 | Command | What it does |
 |---|---|
-| [`tear test`](#tear-test) | Run tests: `*.tear.ts` files, `*.system.ts` systems, `*.tear.tsx` components, Rust crates and host commands |
+| [`tear test`](#tear-test) | Run tests: `*.tear.ts` and `*.tear.py` files, `*.system.ts` systems, `*.tear.tsx` components, folders, Rust crates and host commands |
 | [`tear export`](#tear-export) | Compile a `tpbt1_` replay token, or a pin, into a standalone Vitest, Jest or Bun regression test |
 | [`tear pin`](#tear-pin) | Record replay tokens in `tear.pins.json` |
 | [`tear view`](#tear-view) | Play a recording written by `tear test --record`, or explore a test's state tree live |
@@ -33,8 +33,8 @@ USAGE:
   tear <COMMAND> [OPTIONS]
 
 COMMANDS:
-  test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
-            and host commands (guided, --replay, --shrink, --record)
+  test      Run tests: *.tear.ts and *.tear.py files, *.system.ts systems, *.tear.tsx components,
+            folders, Rust crates and host commands (guided, --replay, --shrink, --record)
   export    Compile a replay token (tpbt1_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
   pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
   view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
@@ -111,18 +111,20 @@ tear test <TARGET> --test <TEST> --replay <TOKEN> [OPTIONS]
 tear test <TARGET> --test <TEST> --shrink <TOKEN> [OPTIONS]
 ```
 
-One kind of test: it opens the real apps, lists the choices available now, sends the chosen action, receives each reply, and checks at quiet. The same command runs five kinds of target:
+One kind of test: it opens the real apps, lists the choices available now, sends the chosen action, receives each reply, and checks at quiet. The same command runs these kinds of target:
 
 | Target | What it is | Served by |
 |---|---|---|
 | `*.tear.ts` | A test: one `test({...})` object or several named ones, with local or process hosts | A Bun process running `@anomaly/tear/mbt`'s host role, or one process per process host plus a driver |
+| `*.tear.py` (or any explicit `*.py`) | A Python `tear_host` script calling `serve_tests(...)` | The active virtual environment's Python (`VIRTUAL_ENV`, sibling venv, `python3` / `python` on `PATH`, or `TEAR_PYTHON`) |
 | `*.system.ts` | A deterministic system: several process hosts, links and fake services, one `test({...})` | One process per host, plus a driver process for the test |
 | `*.tear.tsx`, `*.tear.jsx` | A single-file component test: one `browser()` host | A headless browser host, plus a driver |
+| A folder | A directory holding `*.tear.ts`, `*.tear.py`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx` files or Rust `tear-host` crates (searched four levels deep, skipping hidden folders, caches and virtual environments) | Each discovered target's runner, in one command |
 | A Rust crate (its `Cargo.toml` or directory) | A host binary that depends on `tear-host` and serves `Test`s | The crate's own binary, built by tear |
 | `--host '<cmd>'` | Any host command that speaks the [host protocol](/tear-docs/reference/host-protocol/) | That command |
 | `--listen <PATH\|HOST:PORT>` | A host started elsewhere (a simulator, a phone, another machine through a tunnel) that dials in | That host |
 
-A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds`.
+A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx`, `.py` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds`. When a folder is passed as a target, only files with recognized test names (`*.tear.ts`, `*.tear.py`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx`) and Rust crates depending on `tear-host` are started; ordinary `.py` modules, pytest/unittest files, and virtual environments are skipped.
 
 Two forms take a host that dials in, and they differ in where the test comes from:
 
@@ -176,6 +178,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `TEAR_PYTHON` | unset | Python interpreter for `*.tear.py` / `.py` targets. When unset, tear uses the active `VIRTUAL_ENV`, a sibling virtual environment next to `tear` (`pyvenv.cfg`), or `python3` / `python` on `PATH`. |
 | `TEAR_CALL_TIMEOUT_MS` | `10000` | How long tear waits for each host reply, in milliseconds, capped at 24 hours. A MySQL host's liveness bound defaults to half of it. |
 | `TEAR_OPEN_TIMEOUT_MS` | `120000` | How long a freshly started host process gets for its first `open`, its own startup included (an owned `mysqld`'s data-directory copy, start and migrations). Its later opens get 30 seconds while the process stays up, whatever this says; a process tear has to start again gets this time again. |
 | `TEAR_DET` | unset | How much native determinism the processes `tear test` starts get. `0` keeps them on Ring 2 only: no Ring-1 shim (`libtear_det`'s deterministic clock, entropy and `stat`/`readdir` ordering), no ASLR disabling and no Linux namespaces; `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's flags still apply. `1` turns Ring 1 on for processes that default to Ring 2 (`--host` commands, local-host tests and Rust crate hosts). Unset or any other value leaves each process's default: on for a system's non-browser process hosts and for the driver of a system or component, off otherwise. A host with an explicit Ring-2-only setting (`browser()`, including `*.tear.tsx` components) stays on Ring 2 even under `TEAR_DET=1`. `tear det env` and `tear det exec` ignore `TEAR_DET`; workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest` and `@anomaly/tear/bun` always apply Ring 1 through them. See [Native determinism](/tear-docs/start/installation/#native-determinism-ring-1) for what each ring contains. |
@@ -195,6 +198,8 @@ The first failure stops the trial. A `knownBug` is masked per `--masks`; a run t
 
 ```sh
 tear test examples/counter --plant-bug --runs 100
+tear test examples/reservations-py --fixed --runs 30
+tear test examples/reservations-py/reservations.tear.py --plant-bug --runs 50
 tear test examples/rare-path-ts/rare-path.tear.ts --seed 3 --runs 300 --plant-bug
 tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
 tear test examples/db-gates-ts/bank.tear.ts --plant-bug --schedule pct --runs 100

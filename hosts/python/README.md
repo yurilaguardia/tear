@@ -61,11 +61,11 @@ if __name__ == "__main__":
     serve_tests(CounterTest())
 ```
 
-Run it with `tear test`:
+Save it as `counter.tear.py` and run it with `tear test` (or pass the folder containing it):
 
 ```sh
-tear test --host "python3 counter_host.py" --plant-bug
-tear test --host "python3 counter_host.py" --fixed
+tear test counter.tear.py --plant-bug
+tear test counter.tear.py --fixed
 ```
 
 ## Concurrent rounds

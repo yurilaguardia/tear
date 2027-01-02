@@ -136,7 +136,7 @@ See [pbt/python/README.md](../pbt/python/README.md) for generators, `assume`/`co
 
 ## Your first whole-app test (`tear_host` + `tear test`)
 
-Save the following as `counter_host.py`. It wraps a stateful `CounterApp` as a `Host`, declares a `Test` that offers generated actions and checks both replies and final state, and serves host protocol v4 on the channel `tear` provides:
+Save the following as `counter.tear.py`. It wraps a stateful `CounterApp` as a `Host`, declares a `Test` that offers generated actions and checks both replies and final state, and serves host protocol v4 on the channel `tear` provides:
 
 ```python
 from tear_host import (
@@ -204,22 +204,22 @@ if __name__ == "__main__":
     serve_tests(CounterTest())
 ```
 
-Run the fixed app (passes):
+Run the fixed app (passes) — by file, or by passing the folder containing `*.tear.py` files:
 
 ```sh
-tear test --host "python3 counter_host.py" --fixed
+tear test counter.tear.py --fixed
 ```
 
 Run with the planted bug enabled — `tear` finds the failure, shrinks the action sequence, and prints a `tpbt1_` replay token:
 
 ```sh
-tear test --host "python3 counter_host.py" --plant-bug
+tear test counter.tear.py --plant-bug
 ```
 
 Replay that exact shrunk failure twice to confirm it reproduces identically:
 
 ```sh
-tear test --host "python3 counter_host.py" counter --plant-bug --replay <TOKEN> --twice
+tear test counter.tear.py --test counter --plant-bug --replay <TOKEN> --twice
 ```
 
 ## Concurrent rounds and more examples
