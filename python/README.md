@@ -134,7 +134,7 @@ See [pbt/python/README.md](../pbt/python/README.md) for generators, `assume`/`co
 
 ## Your first whole-app test (`tear_host` + `tear test`)
 
-Save the following as `counter_host.py`. It wraps a stateful `CounterApp` as a `Host`, declares a `Test` that offers generated actions and checks both replies and final state, and serves host protocol v4 over stdio:
+Save the following as `counter_host.py`. It wraps a stateful `CounterApp` as a `Host`, declares a `Test` that offers generated actions and checks both replies and final state, and serves host protocol v4 on the channel `tear` provides:
 
 ```python
 from tear_host import (
