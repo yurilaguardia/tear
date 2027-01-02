@@ -10,9 +10,11 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import site
 import stat
 import subprocess
 import sys
+import sysconfig
 import venv
 import zipfile
 
@@ -741,3 +743,456 @@ def test_consistency_check_catches_planted_version_mismatch_and_committed_wheel(
         subprocess.run(["git", "add", stray_whl.name], cwd=repo, check=True)
         errs = wb.check_consistency(repo)
         assert any("built wheel must not be committed in git" in e for e in errs)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for packaging, CLI lookup, platform checks, and git checks
+# ---------------------------------------------------------------------------
+
+
+def _compile_test_shared_lib(src_dir: Path, name: str, c_source: str) -> Path:
+    c_file = src_dir / f"{name}.c"
+    c_file.write_text(c_source, encoding="utf-8")
+    if sys.platform == "darwin":
+        out = src_dir / f"{name}.dylib"
+        compiler = shutil.which("clang") or shutil.which("cc")
+        if compiler is None:
+            pytest.skip("no C compiler available to build test shared library")
+        cmd = [compiler, "-dynamiclib", "-o", str(out), str(c_file)]
+    else:
+        out = src_dir / f"{name}.so"
+        compiler = shutil.which("cc") or shutil.which("clang")
+        if compiler is None:
+            pytest.skip("no C compiler available to build test shared library")
+        cmd = [compiler, "-shared", "-fPIC", "-o", str(out), str(c_file)]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return out
+
+
+def test_egg_info_and_stray_dist_info_excluded_and_rejected_by_verify_wheel(
+    tmp_path: Path,
+) -> None:
+    repo = _make_synthetic_repo(tmp_path / "repo")
+    host_src = repo / "hosts" / "python" / "src"
+
+    # Simulate leftover setuptools metadata & cache dirs inside src/
+    egg_info = host_src / "tear_host.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Name: tear-host\n", encoding="utf-8")
+    (egg_info / "top_level.txt").write_text("tear_host\n", encoding="utf-8")
+
+    stray_dist_info = host_src / "foreign_pkg-0.1.0.dist-info"
+    stray_dist_info.mkdir()
+    (stray_dist_info / "METADATA").write_text("Name: foreign\n", encoding="utf-8")
+
+    for cache_dir in (".mypy_cache", ".ruff_cache", ".pytest_cache"):
+        d = host_src / "tear_host" / cache_dir
+        d.mkdir()
+        (d / "cached.json").write_text("{}", encoding="utf-8")
+
+    out_dir = tmp_path / "dist"
+    whl = wb.build_host_wheel(repo, out_dir)
+    assert wb.verify_wheel(whl) == []
+
+    with zipfile.ZipFile(whl) as zf:
+        names = zf.namelist()
+        assert not any(".egg-info" in n for n in names)
+        assert not any("foreign_pkg-0.1.0.dist-info" in n for n in names)
+        assert not any(c in n for n in names for c in (".mypy_cache", ".ruff_cache", ".pytest_cache"))
+
+    # Planted bug 1: wheel containing a stray .egg-info/ entry (even with valid RECORD)
+    meta = wb.metadata_from_pyproject(repo / "hosts" / "python" / "pyproject.toml")
+    egg_whl = wb.build_wheel(
+        out_dir=tmp_path / "bad-egg",
+        metadata=meta,
+        tag="py3-none-any",
+        root_is_purelib=True,
+        entries=[
+            wb.WheelEntry("tear_host/__init__.py", b"PROTOCOL_VERSION = 4\n"),
+            wb.WheelEntry("tear_host.egg-info/PKG-INFO", b"Name: tear-host\n"),
+        ],
+    )
+    egg_errs = wb.verify_wheel(egg_whl)
+    assert any(".egg-info" in e for e in egg_errs)
+
+    # Planted bug 2: wheel containing a nested foreign .dist-info/ entry (even with valid RECORD)
+    nested_dist_whl = wb.build_wheel(
+        out_dir=tmp_path / "bad-nested-dist",
+        metadata=meta,
+        tag="py3-none-any",
+        root_is_purelib=True,
+        entries=[
+            wb.WheelEntry("tear_host/__init__.py", b"PROTOCOL_VERSION = 4\n"),
+            wb.WheelEntry("tear_host/foreign-0.1.0.dist-info/METADATA", b"Name: foreign\n"),
+        ],
+    )
+    nested_errs = wb.verify_wheel(nested_dist_whl)
+    assert any(".dist-info" in e for e in nested_errs)
+
+
+def test_tear_cli_user_install_prefers_user_scripts_over_system_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sys_prefix = tmp_path / "usr" / "local"
+    sys_scripts = sys_prefix / "bin"
+    sys_site = sys_prefix / "lib" / "python3.13" / "site-packages"
+    sys_scripts.mkdir(parents=True)
+    sys_site.mkdir(parents=True)
+    sys_tear = _make_fake_tear_script(sys_scripts / "tear", version="0.3.1")
+
+    user_base = tmp_path / "home" / ".local"
+    user_scripts = user_base / "bin"
+    user_site = user_base / "lib" / "python3.13" / "site-packages"
+    user_scripts.mkdir(parents=True)
+    user_site.mkdir(parents=True)
+    user_tear = _make_fake_tear_script(user_scripts / "tear", version="0.4.0")
+
+    user_pkg_init = user_site / "tear_cli" / "__init__.py"
+    user_pkg_init.parent.mkdir(parents=True)
+    user_pkg_init.write_text("# fake user install\n", encoding="utf-8")
+
+    sys_pkg_init = sys_site / "tear_cli" / "__init__.py"
+    sys_pkg_init.parent.mkdir(parents=True)
+    sys_pkg_init.write_text("# fake system install\n", encoding="utf-8")
+
+    def fake_get_path(name: str, scheme: str | None = None, *_args: object, **_kwargs: object) -> str:
+        if scheme is not None and "user" in scheme:
+            if name == "scripts":
+                return str(user_scripts)
+            if name in ("purelib", "platlib"):
+                return str(user_site)
+        else:
+            if name == "scripts":
+                return str(sys_scripts)
+            if name in ("purelib", "platlib"):
+                return str(sys_site)
+        raise KeyError(name)
+
+    monkeypatch.delenv("TEAR_BIN", raising=False)
+    monkeypatch.setattr(sysconfig, "get_path", fake_get_path)
+    monkeypatch.setattr(site, "getusersitepackages", lambda: str(user_site))
+    monkeypatch.setattr(sys, "executable", str(sys_scripts / "python3"))
+    monkeypatch.setattr(sys, "prefix", str(sys_prefix))
+
+    # Case 1: tear_cli was imported from user site-packages -> MUST pick user scripts (0.4.0)
+    monkeypatch.setattr(tear_cli, "__file__", str(user_pkg_init))
+    resolved_user = tear_cli.binary_path()
+    assert resolved_user.resolve() == user_tear.resolve()
+
+    # Case 2: tear_cli was imported from system site-packages -> prefers system scripts (0.3.1)
+    monkeypatch.setattr(tear_cli, "__file__", str(sys_pkg_init))
+    resolved_sys = tear_cli.binary_path()
+    assert resolved_sys.resolve() == sys_tear.resolve()
+
+
+def test_tear_cli_source_install_refuses_to_emit_binaryless_wheel(tmp_path: Path) -> None:
+    pip_python = sys.executable
+    pip_check = subprocess.run(
+        [pip_python, "-m", "pip", "--version"], capture_output=True, text=True, check=False
+    )
+    if pip_check.returncode != 0:
+        venv_dir = tmp_path / "pip-venv"
+        venv.create(venv_dir, with_pip=True)
+        bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+        pip_python = str(bin_dir / ("python.exe" if sys.platform == "win32" else "python"))
+
+    wheel_out = tmp_path / "pip-wheel-out"
+    wheel_out.mkdir()
+    proc = subprocess.run(
+        [
+            pip_python,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-build-isolation",
+            "--wheel-dir",
+            str(wheel_out),
+            str(REPO_ROOT / "python" / "cli"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + "\n" + proc.stderr
+    assert proc.returncode != 0, f"expected source build to fail, but it succeeded:\n{combined}"
+    assert list(wheel_out.glob("*.whl")) == []
+    assert "build_macos_arm64.py" in combined
+    assert "build_linux_x86_64.py" in combined
+
+    # Official wheel builder still builds tear-cli cleanly and excludes _pep517.py
+    tear_bin = _make_fake_tear_script(tmp_path / "tear", version=wb.read_cargo_version(REPO_ROOT))
+    whl = wb.build_cli_wheel(
+        REPO_ROOT, tmp_path / "official-out", platform_tag="macosx_11_0_arm64", tear_bin_path=tear_bin
+    )
+    assert wb.verify_wheel(whl) == []
+    with zipfile.ZipFile(whl) as zf:
+        assert not any("_pep517" in name for name in zf.namelist())
+
+
+def test_linux_platform_tag_override_rejects_lower_glibc_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_synthetic_repo(tmp_path / "repo")
+    tear_bin = _make_fake_tear_script(tmp_path / "tear")
+    pbt_so = tmp_path / "libtear_pbt_ffi.so"
+    pbt_so.write_bytes(b"FAKE_SO")
+
+    monkeypatch.setattr(linux_builder, "preflight_linux_tools", lambda **_kw: None)
+    monkeypatch.setattr(linux_builder, "verify_elf_x86_64", lambda _p: "X86-64")
+    monkeypatch.setattr(linux_builder, "verify_manylinux_deps", lambda _p: ["libc.so.6"])
+    monkeypatch.setattr(linux_builder, "verify_tear_binary_version", lambda _p, _v: None)
+    monkeypatch.setattr(
+        linux_builder,
+        "detect_elf_glibc_version",
+        lambda p: (2, 39) if p.name == "tear" else (2, 34),
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")  # skip live Linux dlopen in this tag test
+
+    # Lower --platform-tag than detected (2, 39) MUST fail and emit no wheels
+    out_bad = tmp_path / "dist-bad"
+    rc_bad = linux_builder.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(out_bad),
+            "--tear-bin",
+            str(tear_bin),
+            "--pbt-lib",
+            str(pbt_so),
+            "--platform-tag",
+            "manylinux_2_35_x86_64",
+            "--skip-build",
+        ]
+    )
+    err_out = capsys.readouterr().err
+    assert rc_bad == 1
+    assert "manylinux_2_35_x86_64" in err_out
+    assert "manylinux_2_39_x86_64" in err_out
+    assert not out_bad.exists() or list(out_bad.glob("*.whl")) == []
+
+    # Higher --platform-tag override is accepted
+    out_ok = tmp_path / "dist-ok"
+    rc_ok = linux_builder.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(out_ok),
+            "--tear-bin",
+            str(tear_bin),
+            "--pbt-lib",
+            str(pbt_so),
+            "--platform-tag",
+            "manylinux_2_40_x86_64",
+            "--skip-build",
+        ]
+    )
+    assert rc_ok == 0
+    assert (out_ok / "tear_cli-0.4.0-py3-none-manylinux_2_40_x86_64.whl").is_file()
+
+
+def test_verify_pbt_lib_abi_rejects_stale_and_accepts_v2_in_builders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lib_v1 = _compile_test_shared_lib(
+        tmp_path,
+        "libtear_pbt_v1",
+        "#include <stdint.h>\nuint32_t tear_pbt_abi_version(void) { return 1; }\n",
+    )
+    lib_v2 = _compile_test_shared_lib(
+        tmp_path,
+        "libtear_pbt_v2",
+        "#include <stdint.h>\nuint32_t tear_pbt_abi_version(void) { return 2; }\n",
+    )
+    lib_missing = _compile_test_shared_lib(
+        tmp_path,
+        "libtear_pbt_missing",
+        "int other_symbol(void) { return 0; }\n",
+    )
+
+    assert wb.verify_pbt_lib_abi(lib_v2) == 2
+    with pytest.raises(RuntimeError, match="ABI 1.*expected 2"):
+        wb.verify_pbt_lib_abi(lib_v1)
+    with pytest.raises(RuntimeError, match="tear_pbt_abi_version"):
+        wb.verify_pbt_lib_abi(lib_missing)
+
+    repo = _make_synthetic_repo(tmp_path / "repo")
+    tear_bin = _make_fake_tear_script(tmp_path / "tear")
+
+    # Verify macOS builder calls verify_pbt_lib_abi when running on macOS arm64
+    monkeypatch.setattr(macos_builder, "preflight_macos_tools", lambda **_kw: None)
+    monkeypatch.setattr(macos_builder, "verify_macos_arm64_arch", lambda _p: ["arm64"])
+    monkeypatch.setattr(macos_builder, "verify_macos_system_libs", lambda _p: ["/usr/lib/libSystem.B.dylib"])
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+
+    rc_mac_v1 = macos_builder.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(tmp_path / "mac-v1"),
+            "--tear-bin",
+            str(tear_bin),
+            "--pbt-lib",
+            str(lib_v1),
+            "--skip-build",
+        ]
+    )
+    assert rc_mac_v1 == 1
+    assert "ABI 1" in capsys.readouterr().err
+
+    rc_mac_v2 = macos_builder.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(tmp_path / "mac-v2"),
+            "--tear-bin",
+            str(tear_bin),
+            "--pbt-lib",
+            str(lib_v2),
+            "--skip-build",
+        ]
+    )
+    assert rc_mac_v2 == 0
+    capsys.readouterr()
+
+    # Verify Linux builder calls verify_pbt_lib_abi when running on Linux x86_64
+    monkeypatch.setattr(linux_builder, "preflight_linux_tools", lambda **_kw: None)
+    monkeypatch.setattr(linux_builder, "verify_elf_x86_64", lambda _p: "X86-64")
+    monkeypatch.setattr(linux_builder, "verify_manylinux_deps", lambda _p: ["libc.so.6"])
+    monkeypatch.setattr(linux_builder, "detect_elf_glibc_version", lambda _p: (2, 34))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+
+    rc_lin_v1 = linux_builder.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(tmp_path / "lin-v1"),
+            "--tear-bin",
+            str(tear_bin),
+            "--pbt-lib",
+            str(lib_v1),
+            "--skip-build",
+        ]
+    )
+    assert rc_lin_v1 == 1
+    assert "ABI 1" in capsys.readouterr().err
+
+    rc_lin_v2 = linux_builder.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(tmp_path / "lin-v2"),
+            "--tear-bin",
+            str(tear_bin),
+            "--pbt-lib",
+            str(lib_v2),
+            "--skip-build",
+        ]
+    )
+    assert rc_lin_v2 == 0
+
+
+def test_tear_cli_relative_tear_bin_override_works_for_main_and_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd_dir = tmp_path / "cwd"
+    path_dir = tmp_path / "path-bin"
+    cwd_dir.mkdir()
+    path_dir.mkdir()
+
+    local_tear = _make_fake_tear_script(cwd_dir / "tear", version="0.3.1")
+    _make_fake_tear_script(path_dir / "tear", version="0.4.0")
+
+    env_with_path = {
+        "PATH": f"{path_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "TEAR_BIN": "./tear",
+        "PYTHONPATH": str(CLI_SRC_DIR),
+    }
+
+    # Both `python -m tear_cli` and `tear_cli.main()` MUST execute ./tear (0.3.1), NOT PATH (0.4.0)
+    mod_proc = subprocess.run(
+        [sys.executable, "-m", "tear_cli", "--version"],
+        cwd=cwd_dir,
+        env=env_with_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert mod_proc.stdout.strip() == "tear 0.3.1"
+
+    main_proc = subprocess.run(
+        [sys.executable, "-c", "import tear_cli; raise SystemExit(tear_cli.main(['--version']))"],
+        cwd=cwd_dir,
+        env=env_with_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert main_proc.stdout.strip() == "tear 0.3.1"
+
+    # With no `tear` on PATH at all, TEAR_BIN=./tear must still succeed via tear_cli.main()
+    env_no_tear_on_path = {
+        "PATH": "/usr/bin:/bin",
+        "TEAR_BIN": "./tear",
+        "PYTHONPATH": str(CLI_SRC_DIR),
+    }
+    main_no_path = subprocess.run(
+        [sys.executable, "-c", "import tear_cli; raise SystemExit(tear_cli.main(['--version']))"],
+        cwd=cwd_dir,
+        env=env_no_tear_on_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert main_no_path.stdout.strip() == "tear 0.3.1"
+
+    # binary_path() returns an absolute path for TEAR_BIN=./tear and resolves bare names via PATH
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("TEAR_BIN", "./tear")
+    bp = tear_cli.binary_path()
+    assert bp.is_absolute()
+    assert bp.resolve() == local_tear.resolve()
+
+    custom_path_bin = _make_fake_tear_script(path_dir / "custom-tear-bin", version="0.4.0")
+    monkeypatch.setenv("PATH", f"{path_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.setenv("TEAR_BIN", "custom-tear-bin")
+    bp_bare = tear_cli.binary_path()
+    assert bp_bare.is_absolute()
+    assert bp_bare.resolve() == custom_path_bin.resolve()
+
+
+def test_consistency_check_reports_git_errors_and_missing_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Non-git directory succeeds cleanly
+    plain_repo = _make_synthetic_repo(tmp_path / "plain-repo")
+    assert wb.check_consistency(plain_repo) == []
+
+    # Corrupt/truncated git index MUST fail --check instead of returning success
+    git_repo = _make_synthetic_repo(tmp_path / "git-repo")
+    if shutil.which("git") is not None:
+        subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
+        (git_repo / ".git" / "index").write_bytes(b"DIRC")  # truncated index -> git exit 128
+        errs = wb.check_consistency(git_repo)
+        assert any("git ls-files" in e and "128" in e for e in errs), f"unexpected errors: {errs}"
+        assert wb.main(["--check", "--repo-root", str(git_repo)]) == 1
+
+    # Missing git executable when .git exists MUST report an error instead of crashing
+    no_git_repo = _make_synthetic_repo(tmp_path / "no-git-repo")
+    (no_git_repo / ".git").mkdir()
+
+    def _raise_missing_git(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError(2, "No such file or directory", "git")
+
+    monkeypatch.setattr(wb.subprocess, "run", _raise_missing_git)
+    errs = wb.check_consistency(no_git_repo)
+    assert any("git" in e.lower() for e in errs), f"unexpected errors: {errs}"
+    assert wb.main(["--check", "--repo-root", str(no_git_repo)]) == 1

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ from _wheel_builder import (  # noqa: E402
     check_consistency,
     format_size,
     read_cargo_version,
+    verify_pbt_lib_abi,
     verify_tear_binary_version,
     verify_wheel,
 )
@@ -296,6 +298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verify_macos_system_libs(tear_bin)
                 verify_macos_system_libs(pbt_lib)
                 verify_tear_binary_version(tear_bin, version)
+                if sys.platform == "darwin" and platform.machine().lower() == "arm64":
+                    verify_pbt_lib_abi(pbt_lib)
 
             built_wheels = [
                 build_meta_wheel(repo_root, out_dir),

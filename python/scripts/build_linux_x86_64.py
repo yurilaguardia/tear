@@ -37,6 +37,7 @@ from _wheel_builder import (  # noqa: E402
     check_consistency,
     format_size,
     read_cargo_version,
+    verify_pbt_lib_abi,
     verify_tear_binary_version,
     verify_wheel,
 )
@@ -274,6 +275,21 @@ def _parse_glibc_from_tag(platform_tag: str) -> tuple[int, int] | None:
     return None
 
 
+def validate_platform_tag_override(
+    platform_tag: str,
+    required_glibc: tuple[int, int],
+) -> None:
+    """Reject a manylinux --platform-tag claiming a lower glibc version than required_glibc."""
+    override_glibc = _parse_glibc_from_tag(platform_tag)
+    if override_glibc is not None and override_glibc < required_glibc:
+        min_tag = f"manylinux_{required_glibc[0]}_{required_glibc[1]}_x86_64"
+        raise RuntimeError(
+            f"--platform-tag {platform_tag!r} claims glibc {override_glibc[0]}.{override_glibc[1]}, "
+            f"but binaries require at least glibc {required_glibc[0]}.{required_glibc[1]} "
+            f"(minimum valid tag: {min_tag})"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build tear Python wheels for Linux x86_64 (PEP 600 manylinux)."
@@ -384,11 +400,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verify_manylinux_deps(tear_bin)
                 verify_manylinux_deps(pbt_lib)
                 verify_tear_binary_version(tear_bin, version)
+                if sys.platform.startswith("linux") and platform.machine().lower() in (
+                    "x86_64",
+                    "amd64",
+                ):
+                    verify_pbt_lib_abi(pbt_lib)
 
                 tear_glibc = detect_elf_glibc_version(tear_bin)
                 pbt_glibc = detect_elf_glibc_version(pbt_lib)
                 auto_tag, detected_glibc = compute_manylinux_tag([tear_glibc, pbt_glibc])
-                platform_tag = args.platform_tag or auto_tag
+                if args.platform_tag is not None:
+                    validate_platform_tag_override(args.platform_tag, detected_glibc)
+                    platform_tag = args.platform_tag
+                    override_glibc = _parse_glibc_from_tag(platform_tag)
+                    if override_glibc is not None:
+                        detected_glibc = max(detected_glibc, override_glibc)
+                else:
+                    platform_tag = auto_tag
             else:
                 platform_tag = args.platform_tag or compute_manylinux_tag([])[0]
                 detected_glibc = _parse_glibc_from_tag(platform_tag)

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import os
 from pathlib import Path
 import shutil
+import site
 import subprocess
 import sys
 import sysconfig
@@ -25,6 +26,79 @@ def _is_executable_file(path: Path) -> bool:
     return True
 
 
+def _user_scheme_names() -> tuple[str, ...]:
+    schemes: list[str] = []
+    get_preferred = getattr(sysconfig, "get_preferred_scheme", None)
+    if callable(get_preferred):
+        try:
+            preferred = get_preferred("user")
+            if preferred:
+                schemes.append(preferred)
+        except KeyError:
+            pass
+    fallback = "nt_user" if os.name == "nt" else "posix_user"
+    if fallback not in schemes:
+        schemes.append(fallback)
+    return tuple(schemes)
+
+
+def _user_site_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def add(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            return
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(resolved)
+
+    try:
+        add(site.getusersitepackages())
+    except Exception:
+        pass
+
+    for scheme in _user_scheme_names():
+        for path_name in ("purelib", "platlib"):
+            try:
+                add(sysconfig.get_path(path_name, scheme))
+            except KeyError:
+                pass
+
+    return dirs
+
+
+def _user_script_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for scheme in _user_scheme_names():
+        try:
+            raw = sysconfig.get_path("scripts", scheme)
+        except KeyError:
+            continue
+        if not raw:
+            continue
+        p = Path(raw)
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(p)
+    return dirs
+
+
+def _is_user_install() -> bool:
+    try:
+        module_path = Path(__file__).resolve()
+    except OSError:
+        return False
+    return any(module_path.is_relative_to(user_dir) for user_dir in _user_site_dirs())
+
+
 def _candidate_script_dirs() -> list[Path]:
     dirs: list[Path] = []
     seen: set[str] = set()
@@ -38,10 +112,17 @@ def _candidate_script_dirs() -> list[Path]:
             seen.add(key)
             dirs.append(p)
 
-    # 1. Active environment scripts directory (where PEP 427 .data/scripts installs `tear`).
+    user_install = _is_user_install()
+    if user_install:
+        # When tear_cli itself is installed in user site-packages (`pip install --user`),
+        # prefer the matching user scripts directory over system-wide scripts.
+        for user_scripts in _user_script_dirs():
+            add(user_scripts)
+
+    # Active environment scripts directory (where PEP 427 .data/scripts installs `tear`).
     add(sysconfig.get_path("scripts"))
 
-    # 2. Directory containing the active Python executable (unresolved first for venv symlinks).
+    # Directory containing the active Python executable (unresolved first for venv symlinks).
     if sys.executable:
         exe = Path(sys.executable)
         add(exe.parent)
@@ -50,50 +131,67 @@ def _candidate_script_dirs() -> list[Path]:
         except OSError:
             pass
 
-    # 3. Prefix bin/Scripts fallback (covers embedded / relocatable venv layouts).
+    # Prefix bin/Scripts fallback (covers embedded / relocatable venv layouts).
     if sys.prefix:
         prefix = Path(sys.prefix)
         add(prefix / ("Scripts" if sys.platform == "win32" else "bin"))
 
-    # 4. User-scheme scripts directory (covers `pip install --user`).
-    user_scheme = "nt_user" if os.name == "nt" else "posix_user"
-    try:
-        add(sysconfig.get_path("scripts", user_scheme))
-    except KeyError:
-        pass
+    # User-scheme scripts directory fallback when not already checked first.
+    if not user_install:
+        for user_scripts in _user_script_dirs():
+            add(user_scripts)
 
     return dirs
 
 
+def _resolve_override(raw: str) -> Path:
+    has_sep = os.sep in raw or (os.altsep is not None and os.altsep in raw)
+    if has_sep:
+        candidate = Path(os.path.abspath(raw))
+        if not _is_executable_file(candidate):
+            raise FileNotFoundError(
+                f"TEAR_BIN points to a missing or non-executable file: {candidate}"
+            )
+        return candidate
+
+    local_candidate = Path(os.path.abspath(raw))
+    if _is_executable_file(local_candidate):
+        return local_candidate
+
+    found = shutil.which(raw)
+    if found:
+        return Path(os.path.abspath(found))
+
+    raise FileNotFoundError(f"TEAR_BIN points to a missing or non-executable file: {raw}")
+
+
 def binary_path() -> Path:
-    """Return the path to the native `tear` CLI executable.
+    """Return the absolute path to the native `tear` CLI executable.
 
     Resolution order:
-    1. ``TEAR_BIN`` environment variable (if set).
-    2. Active Python environment scripts directory (``sysconfig.get_path("scripts")``).
-    3. ``Path(sys.executable).parent`` and prefix/user script directories.
+    1. ``TEAR_BIN`` environment variable (if set; relative paths are resolved against
+       the current working directory and bare names fall back to ``PATH``).
+    2. When ``tear_cli`` itself is installed under the user site-packages directory
+       (e.g. ``pip install --user``), the user-scheme scripts directory first.
+    3. Active Python environment scripts directory (``sysconfig.get_path("scripts")``),
+       ``Path(sys.executable).parent``, prefix scripts, and user-scheme fallback.
     4. ``PATH`` lookup via ``shutil.which``.
     """
     override = os.environ.get("TEAR_BIN")
     if override:
-        override_path = Path(override)
-        if not _is_executable_file(override_path):
-            raise FileNotFoundError(
-                f"TEAR_BIN points to a missing or non-executable file: {override_path}"
-            )
-        return override_path
+        return _resolve_override(override)
 
     exe = _exe_name()
     searched: list[Path] = []
     for directory in _candidate_script_dirs():
-        candidate = directory / exe
+        candidate = Path(os.path.abspath(directory / exe))
         searched.append(candidate)
         if _is_executable_file(candidate):
             return candidate
 
     found = shutil.which(exe)
     if found:
-        return Path(found)
+        return Path(os.path.abspath(found))
 
     searched_str = ", ".join(str(p) for p in searched)
     raise FileNotFoundError(
