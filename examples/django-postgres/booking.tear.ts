@@ -39,6 +39,7 @@ type ServerProcess = Bun.Subprocess<"pipe", "pipe", "pipe">;
 export interface ActorClient {
   readonly port: number;
   readonly agent: Agent;
+  readonly connection: string;
 }
 
 export interface BookingApp {
@@ -218,12 +219,20 @@ async function readStderr(stderr: readonly string[]): Promise<string> {
   return stderr.join("").trim();
 }
 
-async function book(actor: ActorClient, action: BookSeat, stderr: readonly string[]): Promise<BookingReply> {
-  const response = await sendHttp(
-    actor,
-    "POST",
-    "/bookings",
-    JSON.stringify({ seat: action.seat, customer: action.customer }),
+async function book(
+  actor: ActorClient,
+  action: BookSeat,
+  stderr: readonly string[],
+  gates: PostgresTrial["gates"],
+): Promise<BookingReply> {
+  const response = await gates.trackConnection(
+    actor.connection,
+    sendHttp(
+      actor,
+      "POST",
+      "/bookings",
+      JSON.stringify({ seat: action.seat, customer: action.customer }),
+    ),
   );
   if (response.status !== 201 && response.status !== 409) {
     const detail = await readStderr(stderr);
@@ -271,6 +280,7 @@ export const bookingHost = host<BookingApp, BookSeat, BookingReply, BookingRecor
         const actor: ActorClient = {
           port,
           agent: new Agent({ keepAlive: true, maxSockets: 1 }),
+          connection: "c" + (i + 1),
         };
         actors.push(actor);
         const health = await sendHttp(actor, "GET", "/health");
@@ -297,14 +307,14 @@ export const bookingHost = host<BookingApp, BookSeat, BookingReply, BookingRecor
   },
 
   act(app, action) {
-    return book(app.actors[0]!, action, app.stderr);
+    return book(app.actors[0]!, action, app.stderr, app.trial.gates);
   },
 
   round(app, actions) {
     if (actions.length > app.actors.length) {
       throw new Error("django-postgres: too many concurrent bookings");
     }
-    return Promise.all(actions.map((action, actor) => book(app.actors[actor]!, action, app.stderr)));
+    return Promise.all(actions.map((action, actor) => book(app.actors[actor]!, action, app.stderr, app.trial.gates)));
   },
 
   async observe(app) {

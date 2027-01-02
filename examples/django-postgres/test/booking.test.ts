@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalHost, type Sent } from "@anomaly/tear/mbt";
-import bookingTest, { type BookingRecord } from "../booking.tear.ts";
+import bookingTest, { bookingHost, type BookingRecord } from "../booking.tear.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const FILE = "booking.tear.ts";
@@ -128,26 +128,46 @@ function findTear(): string | null {
 
 const TEAR = findTear();
 
+interface StepEvent {
+  name: string;
+  data?: { label?: string; conn?: string };
+}
+interface StepTrace {
+  step: unknown;
+  events?: StepEvent[];
+}
 interface Failure {
   kind: { kind: string; name?: string; phase?: string };
   origin?: { operator: string };
   replayToken: string;
   unshrunkSteps?: number;
-  steps: Array<{ step: unknown }>;
+  steps: StepTrace[];
 }
 interface Report {
   status: string;
   passed?: number;
   failure?: Failure | null;
+  steps?: StepTrace[];
   reproducedFailure?: boolean;
   identical?: boolean | null;
 }
 
-function tear(args: string[]): Report {
+function insertOrder(steps: readonly StepTrace[]): string[] {
+  return steps.flatMap((step) =>
+    (step.events ?? [])
+      .filter((event) => event.name === "db.release" && event.data?.label?.includes("INSERT"))
+      .map((event) => event.data?.conn ?? ""),
+  );
+}
+
+function tear(args: string[], extraEnv?: Record<string, string | undefined>): Report {
+  const env: Record<string, string | undefined> = { ...process.env, ...extraEnv };
+  if (extraEnv !== undefined && !("QUIET_WINDOW_MS" in extraEnv)) delete env["QUIET_WINDOW_MS"];
   const result = Bun.spawnSync([TEAR!, "test", FILE, ...args, "--jobs", "1", "--json"], {
     cwd: ROOT,
     stdout: "pipe",
     stderr: "pipe",
+    env,
   });
   const output = result.stdout.toString();
   try {
@@ -203,5 +223,56 @@ describe.skipIf(TEAR === null || POSTGRES === undefined)(
       expect(fixed.passed).toBe(100);
       expect(fixed.failure).toBeNull();
     }, 300_000);
+
+    test("a 200 ms pause still finds, shrinks, and replays in the recorded INSERT order", () => {
+      const env = { BOOKING_DELAY_MS: "200" };
+      const found = tear(["--plant-bug", "--schedule", "random", "--runs", "100", "--seed", "1"], env);
+      expect(found.status).toBe("fail");
+      const failure = found.failure!;
+      expect(failure.kind.name).toBe("no-double-booking");
+      expect(failure.steps).toHaveLength(1);
+      const recordedInserts = insertOrder(failure.steps);
+      expect(recordedInserts).toHaveLength(2);
+
+      const twice = tear(["--plant-bug", "--replay", failure.replayToken, "--twice"], env);
+      expect(twice.status).toBe("fail");
+      expect(twice.reproducedFailure).toBe(true);
+      expect(twice.identical).toBe(true);
+      expect(insertOrder(twice.steps ?? [])).toEqual(recordedInserts);
+    }, 300_000);
+
+    test("the fixed app passes under a 200 ms pause without false lock timeouts", () => {
+      const fixed = tear(["--fixed", "--schedule", "random", "--runs", "10", "--seed", "1"], {
+        BOOKING_DELAY_MS: "200",
+      });
+      expect(fixed.status).toBe("pass");
+      expect(fixed.passed).toBe(10);
+      expect(fixed.failure).toBeNull();
+    }, 300_000);
+
+    test("a real lock wait on bookingHost still triggers a 55P03 lock timeout", async () => {
+      const ctx = { seed: 1n, services: {}, dataDir: "" };
+      const app = await bookingHost.open(ctx);
+      try {
+        await app.trial.query("BEGIN; SELECT code FROM bookings_seat WHERE code = 'A1' FOR UPDATE");
+        app.trial.gates.beginStep();
+        app.trial.gates.begin(undefined);
+        const started = performance.now();
+        let caught: unknown;
+        try {
+          await bookingHost.act(app, { op: "book", seat: "A1", customer: "ana" }, ctx);
+        } catch (error) {
+          caught = error;
+        }
+        const elapsed = performance.now() - started;
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toMatch(/LockNotAvailable|canceling statement due to lock timeout/);
+        expect(elapsed).toBeLessThan(3_000);
+        const events = app.trial.gates.takeEvents();
+        expect(events.some((event) => event.name === "db.timeout" && event.data.conn === "c1")).toBe(true);
+      } finally {
+        await bookingHost.close?.(app, ctx);
+      }
+    }, 60_000);
   },
 );

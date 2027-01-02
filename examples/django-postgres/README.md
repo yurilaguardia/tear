@@ -29,7 +29,7 @@ To keep connection order fixed across steps and replays:
 - `booking.tear.ts` creates one keep-alive HTTP client (`http.Agent` with `keepAlive: true` and `maxSockets: 1`) per actor and calls `GET /health` in actor order during `open`.
 - `health` calls `connection.ensure_connection()`, binding actor 0's thread to `c1` and actor 1's thread to `c2` before the first step runs.
 
-Every step reuses `c1` for actor 0 and `c2` for actor 1, so replays stay identical and shrinking reduces multi-step failures to one concurrent step.
+Every step reuses `c1` for actor 0 and `c2` for actor 1, so replays stay identical and shrinking reduces multi-step failures to one concurrent step. Each booking request is also wrapped in `app.trial.gates.trackConnection(actor.connection, ...)`, so the gates know when an actor's HTTP request is still running in Python between SQL statements.
 
 ## Requirements
 
@@ -100,17 +100,19 @@ A passing sample checks those runs and settings; it does not prove safety for ev
 
 ## Limits
 
-- **Connection reuse is required for stable `cN` ids.** The test keeps one HTTP/1.1 connection and one PostgreSQL session per actor for the trial. If Django encounters a database error that closes and reopens a thread's connection, the proxy assigns a new `cN` name and later recorded decisions in that trial may no longer match.
-- **Quiet window.** The proxy defaults to `quietWindowMs: 50` (overridable via `QUIET_WINDOW_MS`). Measured with `--schedule random` and `--jobs 1`, adding a Python pause between a request's statements via `BOOKING_DELAY_MS` shows what holds and what breaks when a gap approaches or exceeds the window:
+- **Connection reuse is required for stable `cN` ids and request tracking.** The test keeps one HTTP/1.1 connection and one PostgreSQL session per actor for the trial, and tracks each actor's in-flight HTTP request against its `cN` connection (`c1` for actor 0, `c2` for actor 1). If Django encounters a database error that closes and reopens a thread's connection, the proxy assigns a new `cN` name; later recorded decisions and active-request tracking for that actor no longer match the reopened connection.
+- **Pauses between statements and the quiet window.** The proxy defaults to `quietWindowMs: 50` (overridable via `QUIET_WINDOW_MS`). Because `booking.tear.ts` registers each actor's unanswered HTTP request with `trial.gates.trackConnection(actor.connection, ...)`, the gates treat a tracked connection as busy while it has neither a parked nor an in-flight statement, and wait before taking a choice or timing out another connection's lock wait. Once a connection has a statement parked at a gate or in flight (including waiting on a PostgreSQL lock), it is no longer treated as busy in Python, so real lock waits (`55P03`) and real deadlocks (`40P01`) are still detected and handled.
 
-  | `BOOKING_DELAY_MS` | `QUIET_WINDOW_MS` | Replaying a zero-delay token (20 replays) | Fixed app |
+  Measured with `--schedule random`, `--jobs 1`, and the default `quietWindowMs: 50` (`QUIET_WINDOW_MS` unset), adding a Python pause between a request's statements via `BOOKING_DELAY_MS` keeps recorded order and avoids false lock timeouts:
+
+  | `BOOKING_DELAY_MS` | `QUIET_WINDOW_MS` | Replaying shrunk and unshrunk (different-customer) tokens (20 `--twice` replays each) | Fixed app (`--runs 100`) |
   |---|---|---|---|
-  | 20, 35 | 50 (default) | 20/20 identical, recorded order kept | — |
-  | 45 | 50 (default) | bug reproduced 20/20, 5/20 identical; first replay's `INSERT` order differed in 18/20 | — |
-  | 55–200 | 50 (default) | bug reproduced every time, 8–10/20 identical per delay, recorded order never kept | fails at 60, 100, and 150 (HTTP 500) |
-  | 100 | 250 | 20/20 identical, recorded order kept | 100/100 pass |
-  | 200 | 250 | 20/20 identical, recorded order kept | — |
+  | 100 | 50 (default) | 20/20 identical, recorded `INSERT` order kept | 100/100 pass |
+  | 200 | 50 (default) | 20/20 identical, recorded `INSERT` order kept | 100/100 pass |
+  | 500 | 50 (default) | 20/20 identical, recorded `INSERT` order kept | 100/100 pass |
 
-  The fixed-app failure is a false alarm. While `c1` holds the seat lock and sleeps in Python, `c2` waits for it; once the quiet window passes, tear sees no other runnable statement and chooses a lock timeout for `c2`. You can recognise it from `db.timeout c2: SELECT bookings_seat FOR UPDATE` and SQLSTATE `55P03` in the trace, and Django answering HTTP 500 with `psycopg.errors.LockNotAvailable: canceling statement due to lock timeout` on stderr. To avoid both replay drift and false timeouts, set `QUIET_WINDOW_MS` well above the longest gap between two statements of one request; every choice then takes at least that long.
+  What still does not work without further changes:
+  - **Pauses reaching `ioDeadlineMs` (5 s by default, or half of `TEAR_CALL_TIMEOUT_MS`).** A single gap between statements (or before the first statement) that lasts at least `ioDeadlineMs` is treated as a hung request and fails the step with `no-quiet`.
+  - **Unbound or pooled connections.** Active-request tracking depends on knowing which `cN` connection an unanswered request uses. If an app checks out arbitrary pooled connections per query or opens untracked background connections, the gates fall back to `quietWindowMs` for any untracked connection.
 - **Only database statements are scheduled.** Python execution and HTTP handling between queries run outside tear's schedule.
 - **Extra processes.** Each trial runs the host process, the PostgreSQL postmaster and guard, and the Django server process. Use `--jobs 1` to keep one trial running at a time.
