@@ -805,6 +805,260 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
             self.assertEqual(len(res_only.errors), 0, res_only.errors)
             self.assertEqual(len(res_only.skipped), 1)
 
+    def test_unittest_subtest_three_outcome_spec_table(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-3out-") as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "test_spec_table.py").write_text(
+                "import os\n"
+                "import unittest\n"
+                "from tear_pbt import gen, given, settings\n"
+                "\n"
+                "def record(label: str, x: int) -> None:\n"
+                "    path = os.getenv('TRACE')\n"
+                "    if path:\n"
+                "        with open(path, 'a', encoding='utf-8') as f:\n"
+                "            f.write(f'{label}:{x}\\n')\n"
+                "\n"
+                "class SpecTableCases(unittest.TestCase):\n"
+                "    # Row 1: check fails inside/outside a group, before/after a skip\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r1_inside_before_skip(self, x: int) -> None:\n"
+                "        with self.subTest(kind='req'):\n"
+                "            self.assertLess(x, 0)\n"
+                "        with self.subTest(kind='opt'):\n"
+                "            self.skipTest('opt unavailable')\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r1_inside_after_skip(self, x: int) -> None:\n"
+                "        with self.subTest(kind='opt'):\n"
+                "            self.skipTest('opt unavailable')\n"
+                "        with self.subTest(kind='req'):\n"
+                "            self.assertLess(x, 0)\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r1_outside_before_skip(self, x: int) -> None:\n"
+                "        self.assertLess(x, 0)\n"
+                "        with self.subTest(kind='opt'):\n"
+                "            self.skipTest('opt unavailable')\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r1_outside_after_skip(self, x: int) -> None:\n"
+                "        with self.subTest(kind='opt'):\n"
+                "            self.skipTest('opt unavailable')\n"
+                "        self.assertLess(x, 0)\n"
+                "\n"
+                "    # Row 2: one group skipped, other checks pass -> remaining inputs still run\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r2_direct(self, x: int) -> None:\n"
+                "        record('direct', x)\n"
+                "        if not os.getenv('FIX'):\n"
+                "            self.assertNotEqual(x, 100)\n"
+                "        with self.subTest(backend='optional'):\n"
+                "            self.skipTest('backend unavailable')\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r2_named(self, x: int) -> None:\n"
+                "        with self.subTest(backend='required'):\n"
+                "            record('named', x)\n"
+                "            if not os.getenv('FIX'):\n"
+                "                self.assertNotEqual(x, 100)\n"
+                "        with self.subTest(backend='optional'):\n"
+                "            self.skipTest('backend unavailable')\n"
+                "\n"
+                "    # Row 3: only some inputs skip a group -> other inputs are fully checked\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=2)\n"
+                "    def test_r3_conditional(self, x: int) -> None:\n"
+                "        with self.subTest(kind='large'):\n"
+                "            if x < 99:\n"
+                "                self.skipTest('out of scope')\n"
+                "            record('cond', x)\n"
+                "            if not os.getenv('FIX'):\n"
+                "                self.assertNotEqual(x, 100)\n"
+                "\n"
+                "    # Rows 4, 5, 6: saved failure + partial skip, explicit replay + skip, clean pass prune\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=1)\n"
+                "    def test_r456_backends(self, x: int) -> None:\n"
+                "        for backend in ('local', 'remote'):\n"
+                "            with self.subTest(backend=backend):\n"
+                "                if backend == 'remote' and os.getenv('OFF'):\n"
+                "                    self.skipTest('remote unavailable')\n"
+                "                record(backend, x)\n"
+                "                if not os.getenv('FIX'):\n"
+                "                    self.assertFalse(backend == 'remote' and x == 42)\n"
+                "\n"
+                "    # Row 7: every check skipped on every input -> skipped & nothing deleted\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=2)\n"
+                "    def test_r7_only(self, x: int) -> None:\n"
+                "        with self.subTest(kind='only'):\n"
+                "            if os.getenv('OFF'):\n"
+                "                self.skipTest('temporarily unavailable')\n"
+                "            record('only', x)\n"
+                "            self.assertNotEqual(x, 42)\n"
+                "\n"
+                "    # Row 8: no skips at all -> exact existing behavior\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=2)\n"
+                "    def test_r8_no_skips(self, x: int) -> None:\n"
+                "        with self.subTest(kind='all'):\n"
+                "            record('all', x)\n"
+                "            if not os.getenv('FIX'):\n"
+                "                self.assertNotEqual(x, 42)\n",
+                encoding="utf-8",
+            )
+
+            def _run(method: str, fdir: Path, **extra: str) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
+                trace = fdir / "trace.txt"
+                fdir.mkdir(parents=True, exist_ok=True)
+                trace.write_text("", encoding="utf-8")
+                env = {"PBT_FAILURE_DIR": str(fdir), "TRACE": str(trace), **extra}
+                proc = self._run_unittest([f"test_spec_table.SpecTableCases.{method}"], cwd=tmp_path, extra_env=env)
+                return proc, proc.stdout + proc.stderr, trace.read_text(encoding="utf-8").splitlines()
+
+            # Row 1: all 4 inside/outside x before/after skip combinations fail, shrink to 0, and save.
+            for method in (
+                "test_r1_inside_before_skip",
+                "test_r1_inside_after_skip",
+                "test_r1_outside_before_skip",
+                "test_r1_outside_after_skip",
+            ):
+                fdir = tmp_path / f"db_{method}"
+                proc, out, _ = _run(method, fdir)
+                self.assertNotEqual(proc.returncode, 0, f"{method}:\n{out}")
+                self.assertIn("FAILED (failures=1)", out, method)
+                self.assertIn("PropertyFailureError", out, method)
+                self.assertIn("    0", out, method)
+                self.assertEqual(len(list(fdir.glob("*.jsonl"))), 1, f"{method}:\n{out}")
+
+            # Row 2a: direct check outside group + skipped group catches bug on input 2 (x=100), shrinks, saves.
+            fdir_r2d = tmp_path / "db_r2_direct"
+            proc, out, tr = _run("test_r2_direct", fdir_r2d)
+            self.assertNotEqual(proc.returncode, 0, f"r2_direct:\n{out}")
+            self.assertIn("FAILED (failures=1)", out)
+            self.assertIn("    100", out)
+            self.assertEqual(len(list(fdir_r2d.glob("*.jsonl"))), 1)
+            self.assertIn("direct:100", tr)
+
+            # Row 2b: direct check outside group (passing) + skipped group still runs all inputs.
+            fdir_r2d_ok = tmp_path / "db_r2_direct_ok"
+            proc, out, tr = _run("test_r2_direct", fdir_r2d_ok, FIX="1")
+            self.assertEqual(proc.returncode, 0, f"r2_direct FIX:\n{out}")
+            self.assertEqual(len(tr), 2, tr)
+            self.assertIn("OK (skipped=1)", out)
+            self.assertEqual(len(list(fdir_r2d_ok.glob("*.jsonl"))), 0)
+
+            # Row 2c & 2d: named passing group + skipped group catches bug on input 2, and passes when fixed.
+            fdir_r2n = tmp_path / "db_r2_named"
+            proc, out, tr = _run("test_r2_named", fdir_r2n)
+            self.assertNotEqual(proc.returncode, 0, f"r2_named:\n{out}")
+            self.assertIn("FAILED (failures=1)", out)
+            self.assertIn("    100", out)
+            self.assertEqual(len(list(fdir_r2n.glob("*.jsonl"))), 1)
+
+            fdir_r2n_ok = tmp_path / "db_r2_named_ok"
+            proc, out, tr = _run("test_r2_named", fdir_r2n_ok, FIX="1")
+            self.assertEqual(proc.returncode, 0, f"r2_named FIX:\n{out}")
+            self.assertEqual(len(tr), 2, tr)
+            self.assertIn("OK", out)
+            self.assertNotIn("skipped=", out)
+            self.assertEqual(len(list(fdir_r2n_ok.glob("*.jsonl"))), 0)
+
+            # Row 3: conditional skip on input 1 still checks input 2 (fails when buggy, passes when fixed).
+            fdir_r3 = tmp_path / "db_r3_cond"
+            proc, out, tr = _run("test_r3_conditional", fdir_r3)
+            self.assertNotEqual(proc.returncode, 0, f"r3_cond:\n{out}")
+            self.assertIn("FAILED (failures=1)", out)
+            self.assertIn("    100", out)
+            self.assertEqual(len(list(fdir_r3.glob("*.jsonl"))), 1)
+
+            fdir_r3_ok = tmp_path / "db_r3_cond_ok"
+            proc, out, tr = _run("test_r3_conditional", fdir_r3_ok, FIX="1")
+            self.assertEqual(proc.returncode, 0, f"r3_cond FIX:\n{out}")
+            self.assertIn("cond:100", tr)
+            self.assertIn("OK", out)
+            self.assertNotIn("skipped=", out)
+
+            # Row 4: saved failure stays when remote group is skipped even though local group passes!
+            fdir_r456 = tmp_path / "db_r456"
+            proc1, out1, _ = _run("test_r456_backends", fdir_r456, PBT_SEED="49")
+            self.assertNotEqual(proc1.returncode, 0, out1)
+            self.assertIn("    42", out1)
+            self.assertEqual(len(list(fdir_r456.glob("*.jsonl"))), 1)
+            m_rep = re.search(r"Replay natively:\s+PBT_REPLAY=(\S+)\s+python3\s+-m\s+unittest\s+(.+)", out1)
+            self.assertIsNotNone(m_rep, out1)
+            assert m_rep is not None
+            replay_tok = m_rep.group(1)
+            replay_args = shlex.split(m_rep.group(2).strip())
+
+            proc2, out2, tr2 = _run("test_r456_backends", fdir_r456, PBT_SEED="1", OFF="1")
+            self.assertEqual(proc2.returncode, 0, f"r4 OFF:\n{out2}")
+            self.assertIn("OK", out2)
+            self.assertNotIn("skipped=", out2)
+            self.assertIn("local:42", tr2)
+            self.assertEqual(len(list(fdir_r456.glob("*.jsonl"))), 1, f"Row 4 deleted saved failure!\n{out2}")
+
+            # Re-enabling remote still replays and catches 42!
+            proc3, out3, _ = _run("test_r456_backends", fdir_r456, PBT_SEED="1")
+            self.assertNotEqual(proc3.returncode, 0, f"r4 re-enabled:\n{out3}")
+            self.assertIn("    42", out3)
+            self.assertEqual(len(list(fdir_r456.glob("*.jsonl"))), 1)
+
+            # Row 5: explicit PBT_REPLAY with a skipped group says replay was incomplete (NOT a pass!).
+            rep_inc = self._run_unittest(
+                replay_args,
+                cwd=tmp_path,
+                extra_env={"PBT_REPLAY": replay_tok, "PBT_FAILURE_DIR": str(fdir_r456), "OFF": "1"},
+            )
+            out_inc = rep_inc.stdout + rep_inc.stderr
+            self.assertNotEqual(rep_inc.returncode, 0, f"Row 5 explicit replay should not pass:\n{out_inc}")
+            self.assertIn("UsageError", out_inc)
+            self.assertIn("incomplete", out_inc.lower())
+            self.assertEqual(len(list(fdir_r456.glob("*.jsonl"))), 1)
+
+            # Row 6: saved failure tried again with nothing skipped and passes -> removed!
+            proc6, out6, _ = _run("test_r456_backends", fdir_r456, PBT_SEED="1", FIX="1")
+            self.assertEqual(proc6.returncode, 0, f"r6 fixed:\n{out6}")
+            self.assertIn("OK", out6)
+            self.assertEqual(len(list(fdir_r456.glob("*.jsonl"))), 0, f"Row 6 did not prune saved failure!\n{out6}")
+
+            # Row 7: every check skipped on every input -> reported skipped and nothing deleted!
+            fdir_r7 = tmp_path / "db_r7"
+            p7_fail, out7_fail, _ = _run("test_r7_only", fdir_r7, PBT_SEED="49", PBT_MAX_RUNS="1")
+            self.assertNotEqual(p7_fail.returncode, 0, out7_fail)
+            self.assertEqual(len(list(fdir_r7.glob("*.jsonl"))), 1)
+
+            p7_off, out7_off, tr7_off = _run("test_r7_only", fdir_r7, PBT_SEED="1", OFF="1")
+            self.assertEqual(p7_off.returncode, 0, out7_off)
+            self.assertIn("OK (skipped=1)", out7_off)
+            self.assertEqual(tr7_off, [])
+            self.assertEqual(len(list(fdir_r7.glob("*.jsonl"))), 1, "Row 7 deleted saved failure!")
+
+            p7_re, out7_re, _ = _run("test_r7_only", fdir_r7, PBT_SEED="1", PBT_MAX_RUNS="1")
+            self.assertNotEqual(p7_re.returncode, 0, out7_re)
+            self.assertIn("    42", out7_re)
+
+            # Row 8: no skips at all -> fail/shrink/save, then fixed prunes.
+            fdir_r8 = tmp_path / "db_r8"
+            p8_fail, out8_fail, _ = _run("test_r8_no_skips", fdir_r8, PBT_SEED="49", PBT_MAX_RUNS="1")
+            self.assertNotEqual(p8_fail.returncode, 0, out8_fail)
+            self.assertIn("    42", out8_fail)
+            self.assertEqual(len(list(fdir_r8.glob("*.jsonl"))), 1)
+
+            p8_fix, out8_fix, tr8_fix = _run("test_r8_no_skips", fdir_r8, PBT_SEED="1", FIX="1")
+            self.assertEqual(p8_fix.returncode, 0, out8_fix)
+            self.assertIn("OK", out8_fix)
+            self.assertNotIn("skipped=", out8_fix)
+            self.assertEqual(len(tr8_fix), 3, tr8_fix)  # 1 saved replay + 2 explore runs
+            self.assertEqual(len(list(fdir_r8.glob("*.jsonl"))), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

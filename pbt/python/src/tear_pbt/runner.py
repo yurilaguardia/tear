@@ -18,8 +18,10 @@ from typing import Any, NoReturn
 import unittest
 
 from ._core import (
+    CoreError,
     ExampleTrial,
     ExploreTrial,
+    FailureDbEntry,
     FailureOrigin,
     NeedDone,
     NeedLoadFailures,
@@ -42,6 +44,7 @@ from ._core import (
     RunResult,
     TokenDecodeError,
     TrialReport,
+    token_decode,
 )
 from .failure_db import FailureFile, ScopedFailureFile, resolve_failure_dir
 from .gen import Gen, draw_all_args
@@ -660,6 +663,12 @@ class _PropertyDriver:
         self._kept: list[tuple[tuple[Any, ...], ChoiceSource | None, BaseException]] = []
         self._usage_error: BaseException | None = None
         self._drawn_failures = 0
+        self._phase2_queue: list[FailureDbEntry] = []
+        self._phase2_loaded = False
+        self._retained_phase2: list[FailureDbEntry] = []
+        self._had_complete_trial = False
+        self._had_subtest_pass = False
+        self._first_subtest_skip: BaseException | None = None
         self._t0 = time.perf_counter()
         core_profile = ProfileConfig(
             name=cfg.profile_name,
@@ -692,9 +701,28 @@ class _PropertyDriver:
                 if isinstance(need, NeedTrial):
                     self._handle_trial(run, need.case)
                 elif isinstance(need, NeedLoadFailures):
-                    run.report_failures(self._file.load())
+                    entries = self._file.load()
+                    if not self._phase2_loaded:
+                        self._phase2_loaded = True
+                        if entries:
+                            for entry in entries:
+                                if entry.test_id != self._cfg.test_id:
+                                    continue
+                                try:
+                                    token_decode(entry.token)
+                                except (TokenDecodeError, CoreError, ValueError):
+                                    continue
+                                self._phase2_queue.append(entry)
+                    run.report_failures(entries)
                 elif isinstance(need, NeedSaveFailures):
-                    run.report_saved(self._file.save(need.entries))
+                    entries_to_save = list(need.entries)
+                    if self._retained_phase2:
+                        present = {(e.test_id, e.token) for e in entries_to_save}
+                        for retained in self._retained_phase2:
+                            if (retained.test_id, retained.token) not in present:
+                                entries_to_save.append(retained)
+                                present.add((retained.test_id, retained.token))
+                    run.report_saved(self._file.save(entries_to_save))
                 elif isinstance(need, NeedTimestamp):
                     iso = (
                         datetime.now(timezone.utc)
@@ -720,6 +748,15 @@ class _PropertyDriver:
         src: ChoiceSource | None = None
         pytest_failed, skip_types = _pytest_outcome_types()
         is_post_failure_replay = self._drawn_failures > 0 and isinstance(case, ReplayTrial)
+        phase2_entry: FailureDbEntry | None = None
+        if (
+            self._cfg.replay_token is None
+            and self._phase2_queue
+            and isinstance(case, ReplayTrial)
+            and case.fallback is None
+            and self._drawn_failures == 0
+        ):
+            phase2_entry = self._phase2_queue.pop(0)
         if isinstance(case, ExampleTrial):
             args = self._spec.examples[case.index].args
             call_args = _copy_args(args)
@@ -816,17 +853,10 @@ class _PropertyDriver:
             else None
         )
         fail_exc = sub_fail if sub_fail is not None else direct_fail
-
-        skip_exc = (
+        direct_skip = (
             caught
             if caught is not None and isinstance(caught, skip_types)
-            else (
-                subtest_res.skip
-                if subtest_res is not None
-                and subtest_res.skipped_count > 0
-                and subtest_res.passed == 0
-                else None
-            )
+            else None
         )
 
         if usage_exc is not None:
@@ -850,11 +880,36 @@ class _PropertyDriver:
             caught is None and subtest_res is not None and subtest_res.rejected
         ):
             outcome = OutcomeRejected()
-        elif skip_exc is not None:
-            if not is_post_failure_replay:
-                raise skip_exc
-            outcome = OutcomeRejected()
+        elif direct_skip is not None:
+            if is_post_failure_replay:
+                outcome = OutcomeRejected()
+            else:
+                raise direct_skip
+        elif subtest_res is not None and subtest_res.skipped_count > 0:
+            if self._first_subtest_skip is None:
+                self._first_subtest_skip = subtest_res.skip
+            if subtest_res.passed > 0:
+                self._had_subtest_pass = True
+            if self._cfg.replay_token is not None:
+                reason = (
+                    _error_message(subtest_res.skip)
+                    if subtest_res.skip is not None
+                    else "subTest skipped"
+                )
+                msg = (
+                    f"incomplete replay: a subTest group was skipped ({reason}); "
+                    "cannot verify replay passed"
+                )
+                self._usage_error = UsageError(msg)
+                outcome = OutcomeUsage(msg)
+            elif is_post_failure_replay:
+                outcome = OutcomeRejected()
+            else:
+                if phase2_entry is not None:
+                    self._retained_phase2.append(phase2_entry)
+                outcome = OutcomePassed()
         else:
+            self._had_complete_trial = True
             outcome = OutcomePassed()
 
         self._report_trial(run, src, cx, outcome, started_ms)
@@ -916,6 +971,12 @@ class _PropertyDriver:
             failure=None,
         )
         if result.failure is None:
+            if (
+                not self._had_complete_trial
+                and not self._had_subtest_pass
+                and self._first_subtest_skip is not None
+            ):
+                raise self._first_subtest_skip
             return report
 
         f = result.failure

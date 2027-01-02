@@ -811,11 +811,12 @@ def test_pytest_settings_env_honors_shell_replay(tmp_path: Path, env_expr: str) 
     # 2. Saved witness replayed on a clean checkout without .tear-failures
     orig = tmp_path / "orig"
     orig.mkdir()
+    witness_env_expr = env_expr.replace(', "PBT_SEED": "49"', "")
     (orig / "test_clean.py").write_text(
         "import os\n"
         "from tear_pbt import gen, given, settings\n"
         "\n"
-        f"@settings(env={env_expr.replace(', \"PBT_SEED\": \"49\"', '')}, "
+        f"@settings(env={witness_env_expr}, "
         "seed=int(os.getenv('INITIAL_SEED', '1')), max_runs=1, failure_dir='.tear-failures')\n"
         "@given(gen.int(0, 100))\n"
         "def test_witness(x: int) -> None:\n"
@@ -1079,3 +1080,427 @@ def test_pytest_replay_command_with_chdir_fixture_and_nearer_sibling(
     monkeypatch.chdir(elsewhere)
     monkeypatch.setattr(sys, "path", [str(tests_dir), "/usr/lib/python"])
     assert _pytest_runner_prefix(base_dir=str(tests_dir)) == "python3 -m pytest"
+
+
+def _pytest_supports_subtests() -> bool:
+    import importlib.util
+
+    major = int(pytest.__version__.split(".", 1)[0])
+    if major >= 9:
+        return True
+    return importlib.util.find_spec("pytest_subtests") is not None
+
+
+def test_pytest_subtest_three_outcome_spec_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import unittest
+
+    # Part A: Direct TestCase + pytest-9-like TestResult covering all 8 rows
+    # (always executes, including under bare pytest 8 without pytest-subtests).
+    class _Pytest9LikeResult(unittest.TestResult):
+        def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+            self.skipped.append((test, reason))
+
+        def addError(self, test: unittest.TestCase, err: object) -> None:
+            if isinstance(err, tuple) and len(err) >= 2 and isinstance(err[1], pytest.skip.Exception):
+                self.skipped.append((test, str(err[1])))
+                return
+            super().addError(test, err)  # type: ignore[arg-type]
+
+    direct_db = tmp_path / "direct_db"
+    direct_trace: list[str] = []
+    state = {"off": False, "fix": False}
+
+    class _DirectSpecCases(unittest.TestCase):
+        @given(gen.int(0, 100))
+        @settings(seed=1, max_runs=2, failure_dir=str(direct_db / "r1_in_before"))
+        def test_r1_in_before(self, x: int) -> None:
+            with self.subTest(kind="req"):
+                self.assertLess(x, 0)
+            with self.subTest(kind="opt"):
+                pytest.skip("opt unavailable")
+
+        @given(gen.int(0, 100))
+        @settings(seed=1, max_runs=2, failure_dir=str(direct_db / "r1_out_after"))
+        def test_r1_out_after(self, x: int) -> None:
+            with self.subTest(kind="opt"):
+                pytest.skip("opt unavailable")
+            self.assertLess(x, 0)
+
+        @given(gen.int(0, 100))
+        @settings(seed=1, max_runs=2, failure_dir=str(direct_db / "r2_direct"))
+        def test_r2_direct(self, x: int) -> None:
+            direct_trace.append(f"direct:{x}")
+            if not state["fix"]:
+                self.assertNotEqual(x, 100)
+            with self.subTest(backend="optional"):
+                self.skipTest("backend unavailable")
+
+        @given(gen.int(0, 100))
+        @settings(seed=1, max_runs=2, failure_dir=str(direct_db / "r2_named"))
+        def test_r2_named(self, x: int) -> None:
+            with self.subTest(backend="required"):
+                direct_trace.append(f"named:{x}")
+                if not state["fix"]:
+                    self.assertNotEqual(x, 100)
+            with self.subTest(backend="optional"):
+                self.skipTest("backend unavailable")
+
+        @given(gen.int(0, 100))
+        @settings(seed=1, max_runs=2, failure_dir=str(direct_db / "r3_cond"))
+        def test_r3_cond(self, x: int) -> None:
+            with self.subTest(kind="large"):
+                if x < 99:
+                    self.skipTest("out of scope")
+                direct_trace.append(f"cond:{x}")
+                if not state["fix"]:
+                    self.assertNotEqual(x, 100)
+
+        @given(gen.int(0, 100))
+        @settings(max_runs=1, failure_dir=str(direct_db / "r456"))
+        def test_r456_backends(self, x: int) -> None:
+            for backend in ("local", "remote"):
+                with self.subTest(backend=backend):
+                    if backend == "remote" and state["off"]:
+                        self.skipTest("remote unavailable")
+                    direct_trace.append(f"{backend}:{x}")
+                    if not state["fix"]:
+                        self.assertFalse(backend == "remote" and x == 42)
+
+        @given(gen.int(0, 100))
+        @settings(max_runs=2, failure_dir=str(direct_db / "r7"))
+        def test_r7_only(self, x: int) -> None:
+            with self.subTest(kind="only"):
+                if state["off"]:
+                    pytest.skip("only skipped")
+                self.assertNotEqual(x, 42)
+
+        @given(gen.int(0, 100))
+        @settings(max_runs=2, failure_dir=str(direct_db / "r8"))
+        def test_r8_no_skips(self, x: int) -> None:
+            with self.subTest(kind="all"):
+                if not state["fix"]:
+                    self.assertNotEqual(x, 42)
+
+    def _run_direct(method: str, env_overrides: dict[str, str] | None = None) -> _Pytest9LikeResult:
+        with monkeypatch.context() as mp:
+            for k in ("PBT_SEED", "PBT_REPLAY", "PBT_MAX_RUNS", "PBT_FAILURE_DIR", "PYTEST_CURRENT_TEST"):
+                mp.delenv(k, raising=False)
+            for k, v in (env_overrides or {}).items():
+                mp.setenv(k, v)
+            res = _Pytest9LikeResult()
+            _DirectSpecCases(method).run(res)
+            return res
+
+    # Row 1 (direct)
+    for m in ("test_r1_in_before", "test_r1_out_after"):
+        r = _run_direct(m)
+        assert len(r.failures) == 1 and len(r.skipped) == 0, (m, r.failures, r.errors, r.skipped)
+        assert "    0" in r.failures[0][1]
+        assert len(list((direct_db / m.replace("test_", "")).glob("*.jsonl"))) == 1
+
+    # Row 2 (direct & named)
+    direct_trace.clear()
+    r = _run_direct("test_r2_direct")
+    assert len(r.failures) == 1, (r.failures, r.errors, r.skipped)
+    assert "    100" in r.failures[0][1]
+    assert "direct:100" in direct_trace
+
+    direct_trace.clear()
+    r = _run_direct("test_r2_named")
+    assert len(r.failures) == 1, (r.failures, r.errors, r.skipped)
+    assert "    100" in r.failures[0][1]
+
+    # Row 3 (conditional)
+    direct_trace.clear()
+    r = _run_direct("test_r3_cond")
+    assert len(r.failures) == 1, (r.failures, r.errors, r.skipped)
+    assert "    100" in r.failures[0][1]
+    state["fix"] = True
+    direct_trace.clear()
+    r = _run_direct("test_r3_cond")
+    assert len(r.failures) == 0 and len(r.errors) == 0 and len(r.skipped) == 0, (r.failures, r.errors, r.skipped)
+    assert "cond:100" in direct_trace
+    state["fix"] = False
+
+    # Rows 4, 5, 6 (backends)
+    r4_1 = _run_direct("test_r456_backends", {"PBT_SEED": "49"})
+    assert len(r4_1.failures) == 1, (r4_1.failures, r4_1.errors)
+    m_tok = re.search(r"PBT_REPLAY=(\S+)", r4_1.failures[0][1])
+    assert m_tok is not None, r4_1.failures[0][1]
+    tok4 = m_tok.group(1)
+    assert len(list((direct_db / "r456").glob("*.jsonl"))) == 1
+
+    state["off"] = True
+    r4_2 = _run_direct("test_r456_backends", {"PBT_SEED": "1"})
+    assert len(r4_2.failures) == 0 and len(r4_2.errors) == 0 and len(r4_2.skipped) == 0, (
+        r4_2.failures,
+        r4_2.errors,
+        r4_2.skipped,
+    )
+    assert len(list((direct_db / "r456").glob("*.jsonl"))) == 1, "Row 4 deleted saved failure!"
+
+    # Row 5 (explicit replay with skipped group -> UsageError, NOT a pass)
+    r5 = _run_direct("test_r456_backends", {"PBT_REPLAY": tok4})
+    assert len(r5.errors) == 1 and len(r5.failures) == 0 and len(r5.skipped) == 0, (
+        r5.failures,
+        r5.errors,
+        r5.skipped,
+    )
+    assert "UsageError" in r5.errors[0][1] and "incomplete" in r5.errors[0][1].lower()
+
+    # Row 4 re-enabled still catches 42
+    state["off"] = False
+    r4_3 = _run_direct("test_r456_backends", {"PBT_SEED": "1"})
+    assert len(r4_3.failures) == 1 and "    42" in r4_3.failures[0][1]
+
+    # Row 6 (fixed with nothing skipped -> prunes saved failure)
+    state["fix"] = True
+    r6 = _run_direct("test_r456_backends", {"PBT_SEED": "1"})
+    assert len(r6.failures) == 0 and len(r6.errors) == 0 and len(r6.skipped) == 0
+    assert len(list((direct_db / "r456").glob("*.jsonl"))) == 0, "Row 6 did not prune saved failure!"
+    state["fix"] = False
+
+    # Row 7 (all skipped on every input -> reported skipped and saved failure preserved)
+    r7_1 = _run_direct("test_r7_only", {"PBT_SEED": "49", "PBT_MAX_RUNS": "1"})
+    assert len(r7_1.failures) == 1 and len(list((direct_db / "r7").glob("*.jsonl"))) == 1
+    state["off"] = True
+    r7_2 = _run_direct("test_r7_only", {"PBT_SEED": "1"})
+    assert len(r7_2.failures) == 0 and len(r7_2.errors) == 0 and len(r7_2.skipped) == 1
+    assert len(list((direct_db / "r7").glob("*.jsonl"))) == 1, "Row 7 deleted saved failure!"
+    state["off"] = False
+
+    # Row 8 (no skips -> fail/save then fixed/prune)
+    r8_1 = _run_direct("test_r8_no_skips", {"PBT_SEED": "49", "PBT_MAX_RUNS": "1"})
+    assert len(r8_1.failures) == 1 and len(list((direct_db / "r8").glob("*.jsonl"))) == 1
+    state["fix"] = True
+    r8_2 = _run_direct("test_r8_no_skips", {"PBT_SEED": "1"})
+    assert len(r8_2.failures) == 0 and len(r8_2.errors) == 0 and len(r8_2.skipped) == 0
+    assert len(list((direct_db / "r8").glob("*.jsonl"))) == 0
+    state["fix"] = False
+
+    # Part B: Full pytest subprocesses for all 8 rows when pytest supports subTest isolation
+    # (pytest >= 9 natively, or pytest 8 + pytest-subtests).
+    if not _pytest_supports_subtests():
+        return
+
+    sub_dir = tmp_path / "subproc"
+    sub_dir.mkdir()
+    (sub_dir / "test_spec_subtests.py").write_text(
+        "import os\n"
+        "import unittest\n"
+        "import pytest\n"
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        "def record(label: str, x: int) -> None:\n"
+        "    path = os.getenv('TRACE')\n"
+        "    if path:\n"
+        "        with open(path, 'a', encoding='utf-8') as f:\n"
+        "            f.write(f'{label}:{x}\\n')\n"
+        "\n"
+        "class SpecCases(unittest.TestCase):\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r1_inside_before_skip(self, x: int) -> None:\n"
+        "        with self.subTest(kind='req'):\n"
+        "            self.assertLess(x, 0)\n"
+        "        with self.subTest(kind='opt'):\n"
+        "            self.skipTest('opt')\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r1_inside_after_skip(self, x: int) -> None:\n"
+        "        with self.subTest(kind='opt'):\n"
+        "            pytest.skip('opt')\n"
+        "        with self.subTest(kind='req'):\n"
+        "            self.assertLess(x, 0)\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r1_outside_before_skip(self, x: int) -> None:\n"
+        "        self.assertLess(x, 0)\n"
+        "        with self.subTest(kind='opt'):\n"
+        "            self.skipTest('opt')\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r1_outside_after_skip(self, x: int) -> None:\n"
+        "        with self.subTest(kind='opt'):\n"
+        "            self.skipTest('opt')\n"
+        "        self.assertLess(x, 0)\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r2_direct(self, x: int) -> None:\n"
+        "        record('direct', x)\n"
+        "        if not os.getenv('FIX'):\n"
+        "            self.assertNotEqual(x, 100)\n"
+        "        with self.subTest(backend='optional'):\n"
+        "            self.skipTest('backend unavailable')\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r2_named(self, x: int) -> None:\n"
+        "        with self.subTest(backend='required'):\n"
+        "            record('named', x)\n"
+        "            if not os.getenv('FIX'):\n"
+        "                self.assertNotEqual(x, 100)\n"
+        "        with self.subTest(backend='optional'):\n"
+        "            self.skipTest('backend unavailable')\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=1, max_runs=2)\n"
+        "    def test_r3_conditional(self, x: int) -> None:\n"
+        "        with self.subTest(kind='large'):\n"
+        "            if x < 99:\n"
+        "                self.skipTest('out of scope')\n"
+        "            record('cond', x)\n"
+        "            if not os.getenv('FIX'):\n"
+        "                self.assertNotEqual(x, 100)\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(max_runs=1)\n"
+        "    def test_r456_backends(self, x: int) -> None:\n"
+        "        for backend in ('local', 'remote'):\n"
+        "            with self.subTest(backend=backend):\n"
+        "                if backend == 'remote' and os.getenv('OFF'):\n"
+        "                    self.skipTest('remote unavailable')\n"
+        "                record(backend, x)\n"
+        "                if not os.getenv('FIX'):\n"
+        "                    self.assertFalse(backend == 'remote' and x == 42)\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(max_runs=2)\n"
+        "    def test_r7_only(self, x: int) -> None:\n"
+        "        with self.subTest(kind='only'):\n"
+        "            if os.getenv('OFF'):\n"
+        "                self.skipTest('temporarily unavailable')\n"
+        "            record('only', x)\n"
+        "            self.assertNotEqual(x, 42)\n"
+        "\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(max_runs=2)\n"
+        "    def test_r8_no_skips(self, x: int) -> None:\n"
+        "        with self.subTest(kind='all'):\n"
+        "            record('all', x)\n"
+        "            if not os.getenv('FIX'):\n"
+        "                self.assertNotEqual(x, 42)\n",
+        encoding="utf-8",
+    )
+
+    def _run_py(method: str, fdir: Path, **extra: str) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
+        fdir.mkdir(parents=True, exist_ok=True)
+        trace = fdir / "trace.txt"
+        trace.write_text("", encoding="utf-8")
+        proc = _run_pytest_subprocess(
+            ["-q", f"test_spec_subtests.py::SpecCases::{method}"],
+            cwd=sub_dir,
+            extra_env={"PBT_FAILURE_DIR": str(fdir), "TRACE": str(trace), **extra},
+        )
+        return proc, proc.stdout + proc.stderr, trace.read_text(encoding="utf-8").splitlines()
+
+    # Row 1
+    for m in (
+        "test_r1_inside_before_skip",
+        "test_r1_inside_after_skip",
+        "test_r1_outside_before_skip",
+        "test_r1_outside_after_skip",
+    ):
+        fdir = sub_dir / f"db_{m}"
+        proc, out, _ = _run_py(m, fdir)
+        assert proc.returncode != 0, f"{m}:\n{out}"
+        assert "1 failed" in out, out
+        assert "    0" in out, out
+        assert len(list(fdir.glob("*.jsonl"))) == 1, out
+
+    # Row 2
+    fdir = sub_dir / "db_r2_direct"
+    proc, out, tr = _run_py("test_r2_direct", fdir)
+    assert proc.returncode != 0, out
+    assert "1 failed" in out and "    100" in out, out
+    assert "direct:100" in tr
+    assert len(list(fdir.glob("*.jsonl"))) == 1
+
+    fdir = sub_dir / "db_r2_direct_ok"
+    proc, out, tr = _run_py("test_r2_direct", fdir, FIX="1")
+    assert proc.returncode == 0, out
+    assert len(tr) == 2 and "1 skipped" in out
+
+    fdir = sub_dir / "db_r2_named"
+    proc, out, _ = _run_py("test_r2_named", fdir)
+    assert proc.returncode != 0 and "1 failed" in out and "    100" in out, out
+    assert len(list(fdir.glob("*.jsonl"))) == 1
+
+    fdir = sub_dir / "db_r2_named_ok"
+    proc, out, tr = _run_py("test_r2_named", fdir, FIX="1")
+    assert proc.returncode == 0 and "1 passed" in out and len(tr) == 2, out
+
+    # Row 3
+    fdir = sub_dir / "db_r3"
+    proc, out, _ = _run_py("test_r3_conditional", fdir)
+    assert proc.returncode != 0 and "1 failed" in out and "    100" in out, out
+    assert len(list(fdir.glob("*.jsonl"))) == 1
+
+    fdir = sub_dir / "db_r3_ok"
+    proc, out, tr = _run_py("test_r3_conditional", fdir, FIX="1")
+    assert proc.returncode == 0 and "1 passed" in out and "cond:100" in tr, out
+
+    # Rows 4, 5, 6
+    fdir456 = sub_dir / "db_r456"
+    p1, out1, _ = _run_py("test_r456_backends", fdir456, PBT_SEED="49")
+    assert p1.returncode != 0 and "    42" in out1, out1
+    assert len(list(fdir456.glob("*.jsonl"))) == 1
+    m_rep = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        out1,
+    )
+    assert m_rep is not None, out1
+    tok = m_rep.group(1)
+    rep_target = shlex.split(m_rep.group(2).strip())
+
+    p2, out2, tr2 = _run_py("test_r456_backends", fdir456, PBT_SEED="1", OFF="1")
+    assert p2.returncode == 0 and "1 passed" in out2, out2
+    assert "local:42" in tr2
+    assert len(list(fdir456.glob("*.jsonl"))) == 1, f"Row 4 deleted saved failure!\n{out2}"
+
+    # Row 5: explicit replay with skipped group must fail as incomplete, not pass
+    rep_inc = _run_pytest_subprocess(
+        ["-q", *rep_target],
+        cwd=sub_dir,
+        extra_env={"PBT_REPLAY": tok, "PBT_FAILURE_DIR": str(fdir456), "OFF": "1"},
+    )
+    out_inc = rep_inc.stdout + rep_inc.stderr
+    assert rep_inc.returncode != 0, f"Row 5 explicit replay should not pass:\n{out_inc}"
+    assert "UsageError" in out_inc and "incomplete" in out_inc.lower(), out_inc
+    assert len(list(fdir456.glob("*.jsonl"))) == 1
+
+    # Row 4 re-enabled still catches 42
+    p3, out3, _ = _run_py("test_r456_backends", fdir456, PBT_SEED="1")
+    assert p3.returncode != 0 and "    42" in out3, out3
+
+    # Row 6: fixed with nothing skipped prunes saved failure
+    p6, out6, _ = _run_py("test_r456_backends", fdir456, PBT_SEED="1", FIX="1")
+    assert p6.returncode == 0 and "1 passed" in out6, out6
+    assert len(list(fdir456.glob("*.jsonl"))) == 0, f"Row 6 did not prune!\n{out6}"
+
+    # Row 7: all skipped on every input -> 1 skipped, saved failure preserved
+    fdir7 = sub_dir / "db_r7"
+    p7_1, out7_1, _ = _run_py("test_r7_only", fdir7, PBT_SEED="49", PBT_MAX_RUNS="1")
+    assert p7_1.returncode != 0 and len(list(fdir7.glob("*.jsonl"))) == 1, out7_1
+
+    p7_2, out7_2, tr7 = _run_py("test_r7_only", fdir7, PBT_SEED="1", OFF="1")
+    assert p7_2.returncode == 0 and "1 skipped" in out7_2 and tr7 == [], out7_2
+    assert len(list(fdir7.glob("*.jsonl"))) == 1, f"Row 7 deleted saved failure!\n{out7_2}"
+
+    p7_3, out7_3, _ = _run_py("test_r7_only", fdir7, PBT_SEED="1", PBT_MAX_RUNS="1")
+    assert p7_3.returncode != 0 and "    42" in out7_3, out7_3
+
+    # Row 8: no skips at all
+    fdir8 = sub_dir / "db_r8"
+    p8_1, out8_1, _ = _run_py("test_r8_no_skips", fdir8, PBT_SEED="49", PBT_MAX_RUNS="1")
+    assert p8_1.returncode != 0 and "    42" in out8_1 and len(list(fdir8.glob("*.jsonl"))) == 1, out8_1
+
+    p8_2, out8_2, tr8 = _run_py("test_r8_no_skips", fdir8, PBT_SEED="1", FIX="1")
+    assert p8_2.returncode == 0 and "1 passed" in out8_2 and len(tr8) == 3, out8_2
+    assert len(list(fdir8.glob("*.jsonl"))) == 0
