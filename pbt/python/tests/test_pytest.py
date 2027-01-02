@@ -1504,3 +1504,93 @@ def test_pytest_subtest_three_outcome_spec_table(
     p8_2, out8_2, tr8 = _run_py("test_r8_no_skips", fdir8, PBT_SEED="1", FIX="1")
     assert p8_2.returncode == 0 and "1 passed" in out8_2 and len(tr8) == 3, out8_2
     assert len(list(fdir8.glob("*.jsonl"))) == 0
+
+
+def test_pytest_returning_group_keeps_confirmed_failure_in_both_orders(tmp_path: Path) -> None:
+    """When a skipped subTest returns and confirms a failure, an unchecked simpler sibling must not replace it."""
+    if not _pytest_supports_subtests():
+        pytest.skip("requires pytest 9+ or pytest-subtests plugin")
+
+    import json
+    from tear_pbt._core import token_decode
+
+    (tmp_path / "test_returning.py").write_text(
+        "import os, unittest\n"
+        "from tear_pbt import gen, given\n"
+        "\n"
+        "class TestReturning(unittest.TestCase):\n"
+        "    @given(gen.int(0, 100))\n"
+        "    def test_price(self, quantity: int) -> None:\n"
+        "        local_bug = int(os.environ['LOCAL_BUG'])\n"
+        "        remote_bug = int(os.environ['REMOTE_BUG'])\n"
+        "        for shop, bug in (('local', local_bug), ('remote', remote_bug)):\n"
+        "            with self.subTest(shop=shop):\n"
+        "                if shop == 'remote' and os.environ.get('OFF') == '1':\n"
+        "                    self.skipTest('remote offline')\n"
+        "                if os.environ.get(f'FIX_{shop.upper()}') != '1':\n"
+        "                    self.assertNotEqual(quantity, bug)\n",
+        encoding="utf-8",
+    )
+
+    def _saved_values(fdir: Path) -> list[int]:
+        vals: list[int] = []
+        for path in sorted(fdir.glob("*.jsonl")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                row = json.loads(line)
+                vals.append(token_decode(row["token"]).tape.atoms[0].value)
+        return sorted(vals)
+
+    for remote, local, s1, s2 in ((42, 98, "49", "1"), (98, 42, "1", "49")):
+        fdir = tmp_path / f"db_{remote}_{local}"
+        base = {
+            "PBT_FAILURE_DIR": str(fdir),
+            "PBT_MAX_RUNS": "1",
+            "REMOTE_BUG": str(remote),
+            "LOCAL_BUG": str(local),
+        }
+
+        r1 = _run_pytest_subprocess(
+            ["-q", "test_returning.py::TestReturning::test_price"],
+            cwd=tmp_path,
+            extra_env={**base, "PBT_SEED": s1},
+        )
+        assert r1.returncode != 0, r1.stdout + r1.stderr
+        assert _saved_values(fdir) == [remote]
+
+        r2 = _run_pytest_subprocess(
+            ["-q", "test_returning.py::TestReturning::test_price"],
+            cwd=tmp_path,
+            extra_env={**base, "PBT_SEED": s2, "OFF": "1"},
+        )
+        assert r2.returncode != 0, r2.stdout + r2.stderr
+        assert _saved_values(fdir) == sorted([remote, local])
+
+        r3 = _run_pytest_subprocess(
+            ["-q", "test_returning.py::TestReturning::test_price"],
+            cwd=tmp_path,
+            extra_env={**base, "PBT_SEED": s2, "FIX_LOCAL": "1"},
+        )
+        assert r3.returncode != 0, r3.stdout + r3.stderr
+        assert _saved_values(fdir) == [remote], (
+            f"order ({remote}, {local}): confirmed {remote} was replaced by {_saved_values(fdir)}"
+        )
+
+        r4 = _run_pytest_subprocess(
+            ["-q", "test_returning.py::TestReturning::test_price"],
+            cwd=tmp_path,
+            extra_env={**base, "PBT_SEED": s2, "FIX_LOCAL": "1"},
+        )
+        assert r4.returncode != 0, (
+            f"order ({remote}, {local}): unchanged rerun passed instead of failing at {remote}:\n"
+            f"{r4.stdout + r4.stderr}"
+        )
+        assert _saved_values(fdir) == [remote]
+
+        r5 = _run_pytest_subprocess(
+            ["-q", "test_returning.py::TestReturning::test_price"],
+            cwd=tmp_path,
+            extra_env={**base, "PBT_SEED": s2, "FIX_LOCAL": "1", "FIX_REMOTE": "1"},
+        )
+        assert r5.returncode == 0, r5.stdout + r5.stderr
+        assert _saved_values(fdir) == []
+

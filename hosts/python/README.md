@@ -83,6 +83,7 @@ Set `concurrency >= 2` on `TestInfo` to let `tear test --concurrency` submit mul
 - **Real time and OS threads**: Real wall-clock `asyncio.sleep(t > 0)` timers and OS thread interleaving order are outside the local host helper's determinism guarantees.
 - **Plain `assert` identities without debug ranges**: Plain `assert` failures include source column offsets so two assertions on the same line stay distinct during shrinking. Running Python with `PYTHONNODEBUGRANGES=1` strips column ranges, so two plain `assert` statements on one line share one identity; use named `expect_eq` / `assert_that` checks when debug ranges are disabled.
 - **Read-only `check`/`choices` state**: Read-only hooks receive a `copy.deepcopy` snapshot of `world.state` (preserving exact built-in container types) and compare before/after by net equality for in-place mutations—so writing a Python-equal value such as `True` over `1` inside `check` is not trapped as a write, while the live trial state remains untouched. Custom state objects that cannot be deep-copied cannot be checked for in-place mutations; direct `world.state = ...` assignment is still rejected.
+- **`next_timer_ns` during startup**: A `known_bug` raised by `next_timer_ns` while apps are being opened can still hide an error from closing them.
 
 ## Local checks
 

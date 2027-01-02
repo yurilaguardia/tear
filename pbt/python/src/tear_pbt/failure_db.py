@@ -502,6 +502,7 @@ class ScopedFailureFile:
         if self._file.path is None:
             return None
         retained_set = frozenset(retained_tokens)
+        visible_keys = {_row_key(r) for r in self._visible}
         remaining = list(self._visible)
         updates: list[_SavedRow] = []
         for e in entries:
@@ -556,7 +557,7 @@ class ScopedFailureFile:
                     (
                         i
                         for i, old in enumerate(kept)
-                        if old.has_test_file
+                        if (old.has_test_file or _row_key(old) in visible_keys)
                         and self._owns(old)
                         and old.entry.origin == u.entry.origin
                         and (old.entry.test_id, old.entry.token) not in retained_set
@@ -565,7 +566,11 @@ class ScopedFailureFile:
                 )
                 if idx < 0:
                     kept.append(u)
-                elif u.entry.flaky or _simpler_token(u.entry.token, kept[idx].entry.token):
+                elif (
+                    _row_key(kept[idx]) in visible_keys
+                    or u.entry.flaky
+                    or _simpler_token(u.entry.token, kept[idx].entry.token)
+                ):
                     kept[idx] = u
             return kept
 

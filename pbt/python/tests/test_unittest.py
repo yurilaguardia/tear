@@ -1124,6 +1124,15 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
                 extra_env={"PBT_FAILURE_DIR": str(fdir_a), "PBT_SEED": "1", "PBT_MAX_RUNS": "1", "FIX_LOCAL": "1"},
             )
             self.assertNotEqual(r4.returncode, 0, f"Re-enabled run missed saved 42:\n{r4.stdout + r4.stderr}")
+            self.assertEqual(_saved_values(fdir_a), [42], "Confirmed 42 must remain as the single saved row")
+
+            r4_again = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_a), "PBT_SEED": "1", "PBT_MAX_RUNS": "1", "FIX_LOCAL": "1"},
+            )
+            self.assertNotEqual(r4_again.returncode, 0, f"Unchanged rerun missed saved 42:\n{r4_again.stdout + r4_again.stderr}")
+            self.assertEqual(_saved_values(fdir_a), [42])
 
             r5 = self._run_unittest(
                 ["test_same_origin.TestInvoice.test_price"],
@@ -1184,6 +1193,46 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
                 },
             )
             self.assertNotEqual(b3.returncode, 0, f"Re-enabled run missed saved 98:\n{b3.stdout + b3.stderr}")
+            self.assertEqual(
+                _saved_values(fdir_b),
+                [98],
+                "Confirmed 98 must stay instead of being replaced by unchecked simpler 42",
+            )
+
+            b4 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={
+                    "PBT_FAILURE_DIR": str(fdir_b),
+                    "PBT_SEED": "49",
+                    "PBT_MAX_RUNS": "1",
+                    "FIX_LOCAL": "1",
+                    "LOCAL_BUG": "42",
+                    "REMOTE_BUG": "98",
+                },
+            )
+            self.assertNotEqual(
+                b4.returncode,
+                0,
+                f"Unchanged rerun missed confirmed 98:\n{b4.stdout + b4.stderr}",
+            )
+            self.assertEqual(_saved_values(fdir_b), [98])
+
+            b5 = self._run_unittest(
+                ["test_same_origin.TestInvoice.test_price"],
+                cwd=tmp_path,
+                extra_env={
+                    "PBT_FAILURE_DIR": str(fdir_b),
+                    "PBT_SEED": "49",
+                    "PBT_MAX_RUNS": "1",
+                    "FIX_LOCAL": "1",
+                    "FIX_REMOTE": "1",
+                    "LOCAL_BUG": "42",
+                    "REMOTE_BUG": "98",
+                },
+            )
+            self.assertEqual(b5.returncode, 0, b5.stdout + b5.stderr)
+            self.assertEqual(_saved_values(fdir_b), [])
 
 
 if __name__ == "__main__":
