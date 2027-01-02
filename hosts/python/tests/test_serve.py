@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import copy
 import dataclasses
 import io
@@ -2039,6 +2040,8 @@ def test_check_and_choices_block_in_place_state_mutations() -> None:
         ("set-discard", {1, 2}, lambda w: w.state.discard(1)),
         ("dataclass-attr", _Model([2, 1], 0), lambda w: setattr(w.state, "count", 5)),
         ("dataclass-list", _Model([2, 1], 0), lambda w: w.state.items.sort()),
+        ("counter-update", Counter(start=0), lambda w: w.state.update(["start"])),
+        ("counter-iadd", Counter(start=0), lambda w: w.state.__setitem__("start", w.state["start"] + 1)),
     ]
 
     for label, init, mutator in cases:
@@ -2077,6 +2080,8 @@ def test_check_and_choices_block_in_place_state_mutations() -> None:
         ("tuple-nested-list", ([2, 1],), lambda w: w.state[0].append(9)),
         ("dataclass-attr", _Model([2, 1], 0), lambda w: setattr(w.state, "count", 5)),
         ("dataclass-list", _Model([2, 1], 0), lambda w: w.state.items.sort()),
+        ("counter-update", Counter(start=0), lambda w: w.state.update(["start"])),
+        ("counter-iadd", Counter(start=0), lambda w: w.state.__setitem__("start", w.state["start"] + 1)),
     ]:
         t = _make_test(init, mutator, in_choices=True)
         trial = _Trial(t, t.info(), _open_req())
@@ -2087,10 +2092,25 @@ def test_check_and_choices_block_in_place_state_mutations() -> None:
         finally:
             trial.close()
 
-    # Non-mutating reads in check & choices continue to work seamlessly.
+    # Mutation in check followed by a failing assertion still reports check is read-only
+    # without corrupting trial state.
+    def _mutate_then_assert(w: World[Any]) -> None:
+        w.state["items"].sort()
+        expect_eq("fifo", [2, 1], w.state["items"])
+
+    r_mut_assert = _run_requests(
+        _make_test({"items": [2, 1]}, _mutate_then_assert, in_choices=False),
+        [(1, _open_req())],
+    )
+    assert r_mut_assert[0].ok is False and r_mut_assert[0].error is not None
+    assert r_mut_assert[0].error.kind is ErrorKind.DEFECT
+    assert "check is read-only" in r_mut_assert[0].error.message
+
+    # Non-mutating reads in check & choices preserve exact built-in types (list/dict)
+    # and continue to work seamlessly.
     def _clean_reads(w: World[Any]) -> None:
-        assert isinstance(w.state, dict)
-        assert isinstance(w.state["items"], list)
+        assert type(w.state) is dict
+        assert type(w.state["items"]) is list
         assert w.state == {"items": [2, 1]}
         assert sorted(w.state["items"]) == [1, 2]
         local_copy = w.state["items"].copy()
@@ -2101,8 +2121,11 @@ def test_check_and_choices_block_in_place_state_mutations() -> None:
         assert w.state["items"] == [2, 1]
         expect_eq("fifo", [2, 1], w.state["items"])
 
-    r_clean = _run_requests(
-        _make_test({"items": [2, 1]}, _clean_reads, in_choices=False),
-        [(1, _open_req()), (2, ChoicesRequest(now_ns=1_000, calls=[])), (3, CloseRequest())],
-    )
-    assert all(r.ok for r in r_clean), f"clean reads failed: {[r.error for r in r_clean if not r.ok]}"
+    for in_choices in (False, True):
+        r_clean = _run_requests(
+            _make_test({"items": [2, 1]}, _clean_reads, in_choices=in_choices),
+            [(1, _open_req()), (2, ChoicesRequest(now_ns=1_000, calls=[])), (3, CloseRequest())],
+        )
+        assert all(r.ok for r in r_clean), (
+            f"clean reads (in_choices={in_choices}) failed: {[r.error for r in r_clean if not r.ok]}"
+        )

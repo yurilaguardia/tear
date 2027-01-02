@@ -15,7 +15,7 @@ from types import TracebackType
 from typing import Any, BinaryIO
 
 from .failure import HostError, TestFailure
-from .host import Host, HostCtx, _StartedAsyncRound
+from .host import Host, HostCtx, _PendingRound, _cleanup_awaitables
 from .json_codec import JsonCodecError, JsonDepthError, JsonValue, normalize_app_json
 from .test import (
     Choice,
@@ -90,6 +90,17 @@ _FOREIGN_FUTURE_MSG = (
 
 async def _await_any(awaitable: Awaitable[Any]) -> Any:
     return await awaitable
+
+
+def _is_masked_error(exc: BaseException) -> bool:
+    return isinstance(exc, TestFailure) and exc.failure.known_bug
+
+
+def _pick_primary_error(errors: list[BaseException]) -> BaseException | None:
+    for exc in errors:
+        if not _is_masked_error(exc):
+            return exc
+    return errors[0] if errors else None
 
 
 def _frame_position(tb: TracebackType) -> str | None:
@@ -266,8 +277,8 @@ class _Trial:
         self._info = info
         self._has_state_override = type(test).state is not Test.state
         self._runner: asyncio.Runner | None = None
-        self._loop_error: BaseException | None = None
-        self._tasks: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+        self._loop_errors: list[BaseException] = []
+        self._tasks: list[weakref.ref[asyncio.Task[Any]]] = []
         self._entries: list[tuple[str, Host[Any, Any, Any, Any]]] = []
         self._apps: dict[str, Any] = {}
         self._snapshots: dict[str, JsonValue] = {}
@@ -332,7 +343,7 @@ class _Trial:
         **kwargs: Any,
     ) -> asyncio.Task[Any]:
         task: asyncio.Task[Any] = asyncio.Task(coro, loop=loop, **kwargs)
-        self._tasks.add(task)
+        self._tasks.append(weakref.ref(task))
         return task
 
     def _on_loop_exception(
@@ -342,40 +353,48 @@ class _Trial:
         if exc is None:
             msg = str(context.get("message") or "unhandled event loop error")
             exc = RuntimeError(msg)
-        if self._loop_error is None:
-            self._loop_error = exc
+        self._loop_errors.append(exc)
 
-    def _take_loop_error(self) -> BaseException | None:
-        err = self._loop_error
-        self._loop_error = None
-        return err
+    def _take_loop_errors(self) -> list[BaseException]:
+        errors = self._loop_errors
+        self._loop_errors = []
+        return errors
 
-    def _take_unretrieved_task_error(self) -> BaseException | None:
-        first: BaseException | None = None
-        for task in list(self._tasks):
-            if (
-                task.done()
-                and not task.cancelled()
-                and getattr(task, "_log_traceback", False)
-            ):
+    def _drain_task_errors(self) -> list[BaseException]:
+        errors: list[BaseException] = []
+        alive: list[weakref.ref[asyncio.Task[Any]]] = []
+        for ref in self._tasks:
+            task = ref()
+            if task is None:
+                continue
+            if not task.done():
+                alive.append(ref)
+                continue
+            if not task.cancelled() and getattr(task, "_log_traceback", False):
                 exc = task.exception()
-                if first is None and exc is not None:
-                    first = exc
-        return first
+                if exc is not None:
+                    errors.append(exc)
+        self._tasks = alive
+        return errors
 
     def _clear_loop_errors(self) -> None:
-        self._loop_error = None
-        self._take_unretrieved_task_error()
+        self._loop_errors.clear()
+        self._drain_task_errors()
 
     def _check_loop_error(self, *, check_tasks: bool = False) -> None:
-        err = self._take_loop_error()
-        if err is not None:
-            self._take_unretrieved_task_error()
-            raise err
-        if check_tasks:
-            task_err = self._take_unretrieved_task_error()
-            if task_err is not None:
-                raise task_err
+        errors = self._take_loop_errors()
+        if check_tasks or errors:
+            errors.extend(self._drain_task_errors())
+        primary = _pick_primary_error(errors)
+        if primary is not None:
+            raise primary
+
+    def _check_awaitable_ownership(self, items: Sequence[Any]) -> None:
+        loop = self._runner.get_loop() if self._runner is not None else None
+        for item in items:
+            if asyncio.isfuture(item) and (loop is None or item.get_loop() is not loop):
+                _cleanup_awaitables(items)
+                raise HostError.defect(_FOREIGN_FUTURE_MSG)
 
     def _invoke_host_hook(
         self,
@@ -391,46 +410,26 @@ class _Trial:
                 self._clear_loop_errors()
                 raise
         else:
-            res = fn(*args)
+            try:
+                res = fn(*args)
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "no running event loop" in msg or "no current event loop" in msg:
+                    raise HostError.defect(
+                        f"{exc}; declare the hook as 'async def' to call "
+                        "asyncio.get_running_loop/create_task/gather"
+                    ) from exc
+                raise
+
             if not inspect.isawaitable(res):
                 result = res
-            elif isinstance(res, _StartedAsyncRound):
-                if asyncio.isfuture(res.first) and (
-                    self._runner is None
-                    or res.first.get_loop() is not self._runner.get_loop()
-                ):
-                    res.first.cancel()
-                    raise HostError.defect(_FOREIGN_FUTURE_MSG)
-                runner = self._ensure_runner()
-                try:
-                    result = runner.run(_await_any(res))
-                except BaseException:
-                    self._clear_loop_errors()
-                    raise
-            elif inspect.iscoroutine(res):
-                runner = self._ensure_runner()
-                try:
-                    result = runner.run(res)
-                except BaseException:
-                    self._clear_loop_errors()
-                    raise
-            elif asyncio.isfuture(res):
-                if (
-                    self._runner is not None
-                    and res.get_loop() is self._runner.get_loop()
-                ):
-                    try:
-                        result = self._runner.run(_await_any(res))
-                    except BaseException:
-                        self._clear_loop_errors()
-                        raise
-                else:
-                    res.cancel()
-                    raise HostError.defect(_FOREIGN_FUTURE_MSG)
             else:
+                items: Sequence[Any] = res.items if isinstance(res, _PendingRound) else (res,)
+                self._check_awaitable_ownership(items)
                 runner = self._ensure_runner()
+                coro = res if inspect.iscoroutine(res) else _await_any(res)
                 try:
-                    result = runner.run(_await_any(res))
+                    result = runner.run(coro)
                 except BaseException:
                     self._clear_loop_errors()
                     raise
@@ -514,7 +513,7 @@ class _Trial:
                 raise
             except Exception as exc:  # noqa: BLE001
                 raise HostError.no_quiet(str(exc) or type(exc).__name__) from exc
-            self._check_loop_error(check_tasks=True)
+        self._check_loop_error(check_tasks=True)
 
     def _observe_hosts(self) -> None:
         next_snaps: dict[str, JsonValue] = {}
@@ -554,14 +553,14 @@ class _Trial:
         defect = self._recorder.take_defect()
         if defect is not None:
             raise HostError.defect(defect)
+        if has_copy and not _state_equals(self._state, world._state):
+            raise HostError.defect("check is read-only")
         if raised is not None:
             self._recorder.take_error()
             raise raised
         err = self._recorder.take_error()
         if err is not None:
             raise TestFailure(err)
-        if has_copy and not _state_equals(self._state, world._state):
-            raise HostError.defect("check is read-only")
         self._check_labels = list(self._recorder.labels)
 
     def _perform_host_act(self, host_name: str, action: JsonValue) -> JsonValue:
@@ -854,36 +853,33 @@ class _Trial:
         return earliest
 
     def close(self, *, raise_error: bool = False) -> None:
-        first_error: BaseException | None = None
+        errors: list[BaseException] = []
         try:
             for host_name, host_impl in reversed(self._entries):
                 if host_name not in self._apps:
                     continue
                 app = self._apps.pop(host_name)
                 try:
-                    self._invoke_host_hook(host_impl.close, app, self._ctx)
+                    self._invoke_host_hook(
+                        host_impl.close, app, self._ctx, check_loop_error=False
+                    )
                 except (Exception, asyncio.CancelledError) as exc:
-                    if first_error is None:
-                        first_error = exc
+                    errors.append(exc)
         finally:
             if self._runner is not None:
                 runner = self._runner
                 self._runner = None
-                try:
-                    self._check_loop_error(check_tasks=True)
-                except (Exception, asyncio.CancelledError) as exc:
-                    if first_error is None:
-                        first_error = exc
+                errors.extend(self._take_loop_errors())
+                errors.extend(self._drain_task_errors())
                 try:
                     runner.close()
                 except (Exception, asyncio.CancelledError) as exc:
-                    if first_error is None:
-                        first_error = exc
-                loop_err = self._take_loop_error()
-                if first_error is None and loop_err is not None:
-                    first_error = loop_err
-        if raise_error and first_error is not None:
-            raise first_error
+                    errors.append(exc)
+                errors.extend(self._take_loop_errors())
+        if raise_error:
+            primary = _pick_primary_error(errors)
+            if primary is not None:
+                raise primary
 
 
 @dataclass(slots=True)

@@ -146,58 +146,44 @@ async def async_round(
     return cast(list[ReplyT], list(settled))
 
 
-async def _gather_started_async_round(
-    first_awaitable: Awaitable[ReplyT],
-    app: AppT,
-    rest: Sequence[ActionT],
-    act_fn: Callable[[AppT, ActionT], ReplyT | Awaitable[ReplyT]],
-) -> list[ReplyT]:
-    async def _await_first() -> ReplyT:
-        return await first_awaitable
+def _cleanup_awaitables(items: Sequence[Any]) -> None:
+    for item in items:
+        if asyncio.isfuture(item):
+            item.cancel()
+        elif inspect.iscoroutine(item):
+            item.close()
 
-    async def _run_rest(action: ActionT) -> ReplyT:
-        res = act_fn(app, action)
-        if inspect.isawaitable(res):
-            return await res
-        return res
 
-    tasks: list[asyncio.Task[ReplyT]] = [asyncio.create_task(_await_first())]
-    for action in rest:
-        tasks.append(asyncio.create_task(_run_rest(action)))
+async def _await_round_items(items: list[Any]) -> list[Any]:
+    async def _await_one(item: Awaitable[Any]) -> Any:
+        return await item
+
+    indices: list[int] = []
+    tasks: list[asyncio.Task[Any]] = []
+    for idx, item in enumerate(items):
+        if inspect.isawaitable(item):
+            indices.append(idx)
+            tasks.append(asyncio.create_task(_await_one(item)))
     settled = await asyncio.gather(*tasks, return_exceptions=True)
-    for item in settled:
-        if isinstance(item, BaseException):
-            raise item
-    return cast(list[ReplyT], list(settled))
+    for value in settled:
+        if isinstance(value, BaseException):
+            raise value
+    out = list(items)
+    for idx, value in zip(indices, settled, strict=True):
+        out[idx] = value
+    return out
 
 
-class _StartedAsyncRound(Generic[AppT, ActionT, ReplyT]):
-    """Awaitable returned by `Host.round` when a synchronous `act` returns an awaitable."""
+class _PendingRound(Generic[ReplyT]):
+    """Awaitable returned by `Host.round` when plain `def act` returns any awaitable."""
 
-    __slots__ = ("prefix", "first", "app", "rest", "act_fn")
+    __slots__ = ("items",)
 
-    def __init__(
-        self,
-        prefix: list[ReplyT],
-        first: Awaitable[ReplyT],
-        app: AppT,
-        rest: Sequence[ActionT],
-        act_fn: Callable[[AppT, ActionT], ReplyT | Awaitable[ReplyT]],
-    ) -> None:
-        self.prefix = prefix
-        self.first = first
-        self.app = app
-        self.rest = rest
-        self.act_fn = act_fn
+    def __init__(self, items: list[Any]) -> None:
+        self.items: list[Any] = items
 
     def __await__(self) -> Generator[Any, None, list[ReplyT]]:
-        if self.prefix:
-            return _finish_mixed_async_round(
-                self.prefix, self.first, self.app, self.rest, self.act_fn
-            ).__await__()
-        return _gather_started_async_round(
-            self.first, self.app, self.rest, self.act_fn
-        ).__await__()
+        return _await_round_items(self.items).__await__()
 
 
 class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
@@ -207,11 +193,12 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
     - Hooks declared as `async def` run on the trial's persistent `asyncio.Runner` event
       loop, so `asyncio.get_running_loop()`, `asyncio.create_task()`, and
       `asyncio.gather()` work directly inside them.
-    - Plain synchronous `def` hooks run outside any running event loop, so synchronous
-      code calling `asyncio.run(...)` works normally. If a plain `def` hook returns a
-      coroutine or other awaitable, tear awaits it on the trial's event loop. Hooks that
-      call `asyncio.get_running_loop()`, `asyncio.create_task()`, or `asyncio.gather()`
-      must be declared `async def`.
+    - Plain synchronous `def` hooks always run outside any running event loop (for both
+      single actions and concurrent rounds), so synchronous code calling `asyncio.run(...)`
+      works normally. They may return plain values, lazy coroutines/awaitables, or Futures
+      already attached to the trial's own event loop; tear awaits them on the trial's event
+      loop. Hooks that call `asyncio.get_running_loop()`, `asyncio.create_task()`, or
+      `asyncio.gather()` must be declared `async def`.
     """
 
     def open(self, ctx: HostCtx) -> AppT | Awaitable[AppT]:
@@ -229,36 +216,28 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
     ) -> list[ReplyT] | Awaitable[list[ReplyT]]:
         """Apply a concurrent round of actions, returning one reply per action in order.
 
-        If `act` is an `async def` coroutine function (or a plain `def` returning an
-        awaitable), all actions in the round are launched concurrently via `async_round`.
-        Otherwise they run sequentially outside any event loop; synchronous apps opt into
-        OS-thread concurrency via `threaded_round`.
+        If `act` is an `async def` coroutine function, all actions in the round are launched
+        concurrently via `async_round`. Otherwise every `act` call runs outside any event
+        loop; if any returns an awaitable, all awaitables are awaited concurrently on the
+        trial's event loop and stitched back in order. Synchronous apps opt into OS-thread
+        concurrency via `threaded_round`.
         """
         if not actions:
             return []
         if inspect.iscoroutinefunction(self.act):
             return async_round(app, actions, lambda a, act: self.act(a, act, ctx))
 
-        first = self.act(app, actions[0], ctx)
-        if inspect.isawaitable(first):
-            return _StartedAsyncRound(
-                [], first, app, actions[1:], lambda a, act: self.act(a, act, ctx)
-            )
+        raw: list[Any] = []
+        try:
+            for action in actions:
+                raw.append(self.act(app, action, ctx))
+        except BaseException:
+            _cleanup_awaitables(raw)
+            raise
 
-        replies: list[ReplyT] = [first]
-        for action in actions[1:]:
-            res = self.act(app, action, ctx)
-            if inspect.isawaitable(res):
-                # Mixed sync/async return from act: finish remaining on the event loop.
-                return _StartedAsyncRound(
-                    replies,
-                    res,
-                    app,
-                    actions[len(replies) + 1 :],
-                    lambda a, act: self.act(a, act, ctx),
-                )
-            replies.append(res)
-        return replies
+        if any(inspect.isawaitable(item) for item in raw):
+            return _PendingRound(raw)
+        return cast(list[ReplyT], raw)
 
     def observe(self, app: AppT, ctx: HostCtx) -> SnapT | None:
         """Read-only snapshot at quiet, or None when the host has none."""
@@ -275,17 +254,6 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
     def close(self, app: AppT, ctx: HostCtx) -> None | Awaitable[None]:
         """Clean up resources at the end of a trial."""
         return None
-
-
-async def _finish_mixed_async_round(
-    prefix: list[ReplyT],
-    current_awaitable: Awaitable[ReplyT],
-    app: AppT,
-    rest: Sequence[ActionT],
-    act_fn: Callable[[AppT, ActionT], ReplyT | Awaitable[ReplyT]],
-) -> list[ReplyT]:
-    tail = await _gather_started_async_round(current_awaitable, app, rest, act_fn)
-    return prefix + tail
 
 
 __all__ = [
