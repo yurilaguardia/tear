@@ -3,9 +3,9 @@
 //! host commands given with --host.
 
 use crate::output::{with_stack, CliResult};
-use crate::python_host::{is_python_env_dir, is_python_test_name, is_python_test_os_name};
+use crate::python_host::{is_python_env_dir, is_python_test_os_name};
 use crate::rust_host::{is_crate_target, CrateHost};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tear_mbt_core::test::TestInfo;
@@ -108,7 +108,7 @@ fn folder_targets(path: &Path) -> CliResult<Vec<Target>> {
     let mut found = Vec::new();
     find_files(path, 4, &mut found);
     find_python_files(path, 4, &mut found);
-    find_crates(path, 4, &mut found, &mut HashSet::new());
+    find_crates(path, 4, &mut found, &mut HashMap::new());
     if found.is_empty() {
         return Err(crate::output::CliError::new(format!(
             "{}: no tests found (expected *.tear.ts, *.tear.py, *.system.ts, *.tear.tsx files or a Rust crate depending on tear-host)",
@@ -248,7 +248,7 @@ fn find_python_files(dir: &Path, depth: usize, out: &mut Vec<Target>) {
         if raw_name.to_str().is_some()
             && !fs::canonicalize(&path)
                 .ok()
-                .and_then(|p| p.file_name()?.to_str().map(is_python_test_name))
+                .and_then(|p| p.file_name().map(is_python_test_os_name))
                 .unwrap_or(false)
         {
             continue;
@@ -263,15 +263,18 @@ fn find_python_files(dir: &Path, depth: usize, out: &mut Vec<Target>) {
     }
 }
 
-fn find_crates(dir: &Path, depth: usize, out: &mut Vec<Target>, seen: &mut HashSet<PathBuf>) {
-    if fs::canonicalize(dir).is_ok_and(|c| !seen.insert(c)) {
-        return;
+fn find_crates(dir: &Path, d: usize, out: &mut Vec<Target>, seen: &mut HashMap<PathBuf, usize>) {
+    if let Ok(canon) = fs::canonicalize(dir) {
+        if seen.get(&canon).is_some_and(|&prev| prev >= d) {
+            return;
+        }
+        seen.insert(canon, d);
     }
     for e in sorted_entries(dir) {
         let path = e.path();
         if path.is_dir() {
-            if depth > 0 && !skipped_dir(&e.file_name().to_string_lossy()) {
-                find_crates(&path, depth - 1, out, seen);
+            if d > 0 && !skipped_dir(&e.file_name().to_string_lossy()) {
+                find_crates(&path, d - 1, out, seen);
             }
         } else if e.file_name() == "Cargo.toml"
             && is_crate_target(&path)

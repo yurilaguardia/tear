@@ -1057,3 +1057,335 @@ fn discovery_safety_direct_files_flags_and_host() {
         "pass"
     );
 }
+
+#[test]
+fn recheck_a_setup_check_matches_test_file_import_path() {
+    let (bin, tmp) = (tear_bin(), tempfile::tempdir().unwrap());
+    let (with_pkg, no_pkg) = (tmp.path().join("with-pkg"), tmp.path().join("no-pkg"));
+    create_venv(&with_pkg, true);
+    create_venv(&no_pkg, false);
+    let ve_ok = [("VIRTUAL_ENV", with_pkg.as_os_str())];
+    let ve_no = [("VIRTUAL_ENV", no_pkg.as_os_str())];
+
+    // Row 1: tear_host installed; logging.py or broken tear_host.py in cwd; test in tests/ runs.
+    for shadow in ["logging.py", "tear_host.py"] {
+        let p = Project::new();
+        let marker = p.path().join("marker");
+        p.install("counter.tear.ts", fixtures::COUNTER);
+        p.install("tests/check.tear.py", PY_COUNTER);
+        p.install(
+            shadow,
+            &format!(
+                "open({:?}, 'w').close()\nraise RuntimeError('cwd shadow')\n",
+                marker.to_string_lossy()
+            ),
+        );
+        let rep = run_json(
+            &bin,
+            p.path(),
+            &["test", "--bug-name", "skip", "--runs", "40", "--seed", "1"],
+            &ve_ok,
+            1,
+        );
+        assert_eq!(
+            ids(&rep),
+            BTreeSet::from(["counter-ts".into(), "py-counter".into()])
+        );
+        assert!(rep.get("skipped").is_none(), "{shadow}: {rep}");
+        assert!(!marker.exists(), "{shadow} in cwd was executed");
+    }
+
+    // Row 2: tear_host not installed; tear_host.py in cwd; test in tests/ is skipped, TS runs.
+    let p2 = Project::new();
+    let marker2 = p2.path().join("marker");
+    p2.install("counter.tear.ts", fixtures::COUNTER);
+    p2.install("tests/check.tear.py", PY_COUNTER);
+    p2.install(
+        "tear_host.py",
+        &format!("open({:?}, 'w').close()\n", marker2.to_string_lossy()),
+    );
+    let rep2 = run_json(&bin, p2.path(), &["test", "--runs", "1"], &ve_no, 0);
+    assert_eq!(rep2["testId"], "counter-ts");
+    assert_eq!(rep2["skipped"][0]["target"], "tests/check.tear.py");
+    assert!(rep2["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tear_host"));
+    assert!(!marker2.exists(), "cwd tear_host.py was executed");
+
+    // Row 3: tear_host only beside the test file -> test runs.
+    let p3 = Project::new();
+    p3.install("counter.tear.ts", fixtures::COUNTER);
+    p3.install("tests/check.tear.py", PY_COUNTER);
+    symlink(
+        py_src().join("tear_host"),
+        p3.path().join("tests/tear_host"),
+    )
+    .unwrap();
+    let rep3 = run_json(
+        &bin,
+        p3.path(),
+        &["test", "--bug-name", "skip", "--runs", "40", "--seed", "1"],
+        &ve_no,
+        1,
+    );
+    assert_eq!(
+        ids(&rep3),
+        BTreeSet::from(["counter-ts".into(), "py-counter".into()])
+    );
+    assert!(rep3.get("skipped").is_none(), "{rep3}");
+
+    // Row 4: two test folders, tear_host beside only one -> one runs, other skipped with reason.
+    let p4 = Project::new();
+    p4.install("a/one.tear.py", PY_COUNTER);
+    p4.install("b/two.tear.py", PY_COUNTER);
+    symlink(py_src().join("tear_host"), p4.path().join("a/tear_host")).unwrap();
+    let rep4 = run_json(&bin, p4.path(), &["test", "--runs", "1"], &ve_no, 0);
+    assert_eq!(rep4["testId"], "py-counter");
+    assert_eq!(rep4["target"], "a/one.tear.py");
+    assert_eq!(rep4["skipped"][0]["target"], "b/two.tear.py");
+    assert!(rep4["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tear_host"));
+
+    // Row 5: python3 never answers, many test files in different folders -> one wait, all skipped.
+    let p5 = Project::new();
+    p5.install("counter.tear.ts", fixtures::COUNTER);
+    for rel in ["a/one.tear.py", "b/two.tear.py", "c/three.tear.py"] {
+        p5.install(rel, PY_COUNTER);
+    }
+    let shim_dir = tmp.path().join("hang-shims");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let real_bun = String::from_utf8(
+        Command::new("which")
+            .arg(support::bun())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let sleep_bin =
+        String::from_utf8(Command::new("which").arg("sleep").output().unwrap().stdout).unwrap();
+    symlink(real_bun.trim(), shim_dir.join("bun")).unwrap();
+    let shim_py = shim_dir.join("python3");
+    std::fs::write(
+        &shim_py,
+        format!("#!/bin/sh\nexec {} 10\n", sleep_bin.trim()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hang_env = [
+        ("PATH", shim_dir.as_os_str()),
+        ("TEAR_CALL_TIMEOUT_MS", OsStr::new("800")),
+    ];
+    let started = std::time::Instant::now();
+    let rep5 = run_json(&bin, p5.path(), &["test", "--runs", "1"], &hang_env, 0);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(2000),
+        "waited more than once: {elapsed:?}"
+    );
+    assert_eq!(rep5["testId"], "counter-ts");
+    let skipped = rep5["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 3, "{rep5}");
+}
+
+#[test]
+fn recheck_b_setup_timeout_does_not_consume_time_budget() {
+    let (p, bin, tmp) = (Project::new(), tear_bin(), tempfile::tempdir().unwrap());
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    p.install("check.tear.py", PY_COUNTER);
+    let shim_dir = tmp.path().join("shims");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let real_bun = String::from_utf8(
+        Command::new("which")
+            .arg(support::bun())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let sleep_bin =
+        String::from_utf8(Command::new("which").arg("sleep").output().unwrap().stdout).unwrap();
+    symlink(real_bun.trim(), shim_dir.join("bun")).unwrap();
+    let shim_py = shim_dir.join("python3");
+    std::fs::write(
+        &shim_py,
+        format!("#!/bin/sh\nexec {} 10\n", sleep_bin.trim()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [
+        ("PATH", shim_dir.as_os_str()),
+        ("TEAR_CALL_TIMEOUT_MS", OsStr::new("1500")),
+    ];
+
+    let bug = run_json(
+        &bin,
+        p.path(),
+        &[
+            "test",
+            "--time",
+            "1s",
+            "--runs",
+            "20",
+            "--plant-bug",
+            "--seed",
+            "1",
+        ],
+        &env,
+        1,
+    );
+    assert_eq!(bug["status"], "fail");
+    assert!(bug["runs"].as_u64().unwrap() >= 1);
+    assert_eq!(bug["skipped"][0]["target"], "check.tear.py");
+
+    let ok = run_json(
+        &bin,
+        p.path(),
+        &["test", "--time", "1s", "--runs", "1", "--fixed"],
+        &env,
+        0,
+    );
+    assert_eq!(ok["status"], "pass");
+    assert_eq!(ok["runs"], 1);
+}
+
+#[test]
+fn recheck_c_double_slash_relative_replay_stays_relative() {
+    let (p, bin, src) = (Project::new(), tear_bin(), py_src());
+    p.install("check.tear.py", PY_COUNTER);
+    p.install("nested/check.tear.py", PY_COUNTER);
+    let mut paths = vec![bin.parent().unwrap().to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let sh_path = std::env::join_paths(paths).unwrap();
+
+    for (arg, want_target) in [
+        (".//check.tear.py", "check.tear.py"),
+        (".//nested", "nested/check.tear.py"),
+    ] {
+        let human = run(
+            &bin,
+            p.path(),
+            &["test", arg, "--plant-bug", "--runs", "40", "--seed", "1"],
+            &[("PYTHONPATH", src.as_os_str())],
+        );
+        assert_eq!(human.status.code(), Some(1), "{arg}: {}", said(&human));
+        let text = said(&human);
+        let cmd = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("replay:"))
+            .unwrap()
+            .trim();
+        assert!(!cmd.contains(&format!(" /{want_target}")), "{arg}: {cmd}");
+        let pasted = run(
+            Path::new("sh"),
+            p.path(),
+            &["-c", cmd],
+            &[
+                ("PATH", sh_path.as_os_str()),
+                ("PYTHONPATH", src.as_os_str()),
+            ],
+        );
+        assert_eq!(pasted.status.code(), Some(1), "{arg}: {}", said(&pasted));
+        assert!(said(&pasted).contains("reproduced the failure"));
+    }
+
+    let rec = p.path().join("rec");
+    let rep = run_py(
+        p.path(),
+        &[
+            "test",
+            ".//check.tear.py",
+            "--runs",
+            "1",
+            "--record",
+            rec.to_str().unwrap(),
+        ],
+        &[],
+        0,
+    );
+    assert_eq!(rep["target"], "check.tear.py");
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(rec.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["system"], "check.tear.py");
+    assert!(
+        manifest["replayCommand"]
+            .as_str()
+            .unwrap()
+            .starts_with("tear test check.tear.py "),
+        "{manifest}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recheck_d_symlink_to_non_utf8_tear_py_is_discovered() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let p = Project::new();
+    p.install("suite/counter.tear.ts", fixtures::COUNTER);
+    let raw_test = p
+        .path()
+        .join(OsString::from_vec(b"caf\xe9.tear.py".to_vec()));
+    let raw_other = p.path().join(OsString::from_vec(b"caf\xe9.py".to_vec()));
+    std::fs::write(&raw_test, PY_COUNTER).unwrap();
+    std::fs::write(&raw_other, "raise SystemExit(99)\n").unwrap();
+    symlink(
+        OsString::from_vec(b"../caf\xe9.tear.py".to_vec()),
+        p.path().join("suite/order.tear.py"),
+    )
+    .unwrap();
+    symlink(
+        OsString::from_vec(b"../caf\xe9.py".to_vec()),
+        p.path().join("suite/skip.tear.py"),
+    )
+    .unwrap();
+
+    let rep = run_py(
+        p.path(),
+        &[
+            "test",
+            "suite",
+            "--bug-name",
+            "skip",
+            "--runs",
+            "40",
+            "--seed",
+            "1",
+        ],
+        &[],
+        1,
+    );
+    assert_eq!(
+        ids(&rep),
+        BTreeSet::from(["counter-ts".into(), "py-counter".into()])
+    );
+}
+
+#[test]
+fn recheck_e_deep_symlink_does_not_hide_shorter_rust_crate() {
+    let (p, rt) = (Project::new(), rust_target());
+    let rt_env = [("CARGO_TARGET_DIR", rt.as_os_str())];
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    install_crate(&p, "z/pkg");
+    std::fs::create_dir_all(p.path().join("a/b/c")).unwrap();
+    symlink("../../../z", p.path().join("a/b/c/link")).unwrap();
+
+    let rep = run_py(p.path(), &["test", ".", "--runs", "1"], &rt_env, 0);
+    assert_eq!(
+        ids(&rep),
+        BTreeSet::from(["counter-ts".into(), "rust-counter".into()])
+    );
+    let only = run_py(
+        p.path(),
+        &["test", ".", "--test", "rust-counter", "--runs", "1"],
+        &rt_env,
+        0,
+    );
+    assert_eq!(only["testId"], "rust-counter");
+}

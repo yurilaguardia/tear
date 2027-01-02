@@ -194,7 +194,6 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     }
     let (mut opts, positionals) = Opts::parse(args)?;
     opts.progress = time_budget::progress_wanted(opts.progress, flags.json);
-    let budget = Budget::new(opts.time, opts.progress);
     let mut selection = test_targets::split_args(&positionals)?;
     selection.tests.extend(opts.tests.iter().cloned());
     let mut targets = selection.targets;
@@ -211,6 +210,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     // are the targeted single-test ones: refuse them before binding, not silently ignore them.
     if targets.is_empty() && opts.listen.is_some() {
         check_mode_flags(&opts, false)?;
+        let budget = Budget::new(opts.time, opts.progress);
         return run_dialed_in(&selection.tests, &opts, &budget);
     }
     if targets.is_empty() {
@@ -271,6 +271,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             _ => None,
         })
         .collect();
+    let budget = Budget::new(opts.time, opts.progress);
     let started = Instant::now();
     if plans.len() == 1 {
         let plan = &plans[0];
@@ -872,14 +873,14 @@ fn plans_for(
             } else {
                 &missing
             };
-            let mut py_setup: Option<Result<PathBuf, String>> = None;
+            let mut py_setup = python_host::PythonSetupCache::default();
             for path in discovered_py {
                 python_host::validate_utf8_path(path)?;
-                match py_setup.get_or_insert_with(python_host::check_python_setup) {
-                    Ok(py) => load_python_plans(path, Some(py), py_filters, opts, &mut plans)?,
+                match py_setup.check(path) {
+                    Ok(py) => load_python_plans(path, Some(&py), py_filters, opts, &mut plans)?,
                     Err(reason) => skipped.push(SkippedTarget {
                         target: python_host::display_python_path(path),
-                        reason: reason.clone(),
+                        reason,
                     }),
                 }
             }

@@ -2,6 +2,7 @@
 //! as a host process speaking host protocol v4 through `tear_host`.
 
 use crate::output::{strip_verbatim_prefix, CliError, CliResult};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,13 +14,13 @@ const PY_NAMES: &[&str] = if cfg!(windows) {
     &["python3", "python"]
 };
 
-pub fn is_python_test_name(name: &str) -> bool {
-    !name.starts_with('.') && name.ends_with(".tear.py")
-}
+const SETUP_CHECK: &str = "import sys; p=sys.path[:1]==['']; p and sys.path.pop(0); \
+    import importlib.util; p and sys.path.insert(0,sys.argv[1]); \
+    importlib.util.find_spec('tear_host') or (_ for _ in ()).throw(ModuleNotFoundError(\"No module named 'tear_host'\"))";
 
 pub fn is_python_test_os_name(name: &OsStr) -> bool {
     if let Some(s) = name.to_str() {
-        return is_python_test_name(s);
+        return !s.starts_with('.') && s.ends_with(".tear.py");
     }
     #[cfg(unix)]
     {
@@ -46,53 +47,79 @@ fn display_python_path_in(path: &Path, cwd: Option<&Path>) -> String {
         .and_then(|d| clean.strip_prefix(d).ok())
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(&clean);
+    let rel = rel
+        .strip_prefix(".")
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(rel);
     let text = rel.to_string_lossy();
-    let trimmed = text
-        .strip_prefix("./")
-        .filter(|r| !r.starts_with('-'))
-        .unwrap_or(&text);
-    if trimmed.starts_with('-') {
-        format!("./{trimmed}")
+    if text.starts_with('-') {
+        format!("./{text}")
     } else {
-        trimmed.to_owned()
+        text.into_owned()
     }
 }
 
-/// Probes once whether Python + `tear_host` are available for discovered Python tests.
-pub fn check_python_setup() -> Result<PathBuf, String> {
-    let py = resolve_python().map_err(|e| e.message)?;
-    let timeout = default_call_timeout();
-    let Some(out) = crate::doctor::run_with_timeout(&py, &["-c", "import tear_host"], timeout)
-        .map_err(|e| format!("can't run Python ({}): {e}", py.display()))?
-    else {
-        return Err(format!(
-            "Python ({}) setup check timed out after {}",
-            py.display(),
-            format_setup_timeout(timeout)
-        ));
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if is_missing_tear_host(&stderr) {
-            return Err(missing_tear_host_msg(&py));
+/// Per-script-folder setup cache for discovered Python tests; timeouts and missing/unrunnable
+/// interpreters are cached globally so a hanging `python3` is waited for only once.
+#[derive(Default)]
+pub struct PythonSetupCache {
+    fatal: Option<String>,
+    by_dir: HashMap<PathBuf, Result<PathBuf, String>>,
+}
+
+impl PythonSetupCache {
+    pub fn check(&mut self, script: &Path) -> Result<PathBuf, String> {
+        if let Some(err) = &self.fatal {
+            return Err(err.clone());
         }
-        let detail = stderr.trim();
-        let detail = if detail.is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        } else {
-            detail.to_owned()
+        let resolved = std::fs::canonicalize(script)
+            .or_else(|_| std::path::absolute(script))
+            .unwrap_or_else(|_| script.to_path_buf());
+        let dir = resolved.parent().unwrap_or(Path::new(".")).to_path_buf();
+        if let Some(cached) = self.by_dir.get(&dir) {
+            return cached.clone();
+        }
+        let py = match resolve_python() {
+            Ok(py) => py,
+            Err(e) => return self.set_fatal(e.message),
         };
-        return Err(if detail.is_empty() {
-            format!(
-                "can't run Python ({}): exited with {}",
-                py.display(),
-                out.status
-            )
+        let (py_disp, timeout) = (py.display().to_string(), default_call_timeout());
+        let args = [OsStr::new("-c"), OsStr::new(SETUP_CHECK), dir.as_os_str()];
+        let out = match crate::doctor::run_with_timeout(&py, &args, timeout) {
+            Ok(Some(out)) => out,
+            Ok(None) => {
+                let t = format_setup_timeout(timeout);
+                return self.set_fatal(format!(
+                    "Python ({py_disp}) setup check timed out after {t}"
+                ));
+            }
+            Err(e) => return self.set_fatal(format!("can't run Python ({py_disp}): {e}")),
+        };
+        let res = if out.status.success() {
+            Ok(py)
         } else {
-            format!("can't run Python ({}): {detail}", py.display())
-        });
+            let err = String::from_utf8_lossy(&out.stderr);
+            let out_s = String::from_utf8_lossy(&out.stdout);
+            let d = Some(err.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(out_s.trim());
+            Err(if is_missing_tear_host(&err) {
+                missing_tear_host_msg(&py)
+            } else if d.is_empty() {
+                format!("can't run Python ({py_disp}): exited with {}", out.status)
+            } else {
+                format!("can't run Python ({py_disp}): {d}")
+            })
+        };
+        self.by_dir.insert(dir, res.clone());
+        res
     }
-    Ok(py)
+
+    fn set_fatal(&mut self, msg: String) -> Result<PathBuf, String> {
+        self.fatal = Some(msg.clone());
+        Err(msg)
+    }
 }
 
 fn format_setup_timeout(d: Duration) -> String {
@@ -396,6 +423,8 @@ mod tests {
         let cwd = Some(Path::new("/work/proj"));
         for (p, want) in [
             ("/work/proj/a.tear.py", "a.tear.py"),
+            (".//a.tear.py", "a.tear.py"),
+            (".//-daily.tear.py", "./-daily.tear.py"),
             ("./-daily.tear.py", "./-daily.tear.py"),
             ("/work/proj/-daily.tear.py", "./-daily.tear.py"),
             ("py-alias/case.tear.py", "py-alias/case.tear.py"),
@@ -421,7 +450,9 @@ mod tests {
         {
             use std::os::unix::ffi::OsStringExt;
             let bad = PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9.tear.py".to_vec()));
+            let non_test = PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9.py".to_vec()));
             assert!(is_python_test_os_name(bad.as_os_str()));
+            assert!(!is_python_test_os_name(non_test.as_os_str()));
             assert!(PythonHost::load(&bad, None)
                 .unwrap_err()
                 .message
