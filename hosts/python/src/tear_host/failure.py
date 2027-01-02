@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, ClassVar, NoReturn
 
 from .json_codec import JsonValue, encode_json, normalize_app_json
@@ -271,6 +272,19 @@ def known_bug(name: str, *, issue: str | None = None) -> NoReturn:
     raise TestFailure.known_bug(name, issue=issue)
 
 
+def is_masked_error(exc: BaseException) -> bool:
+    """Return True when `exc` is a known-bug `TestFailure` that may be masked."""
+    return isinstance(exc, TestFailure) and exc.failure.known_bug
+
+
+def pick_primary_error(errors: Sequence[BaseException]) -> BaseException | None:
+    """Choose one error to report: first unmasked error, else first masked error."""
+    for exc in errors:
+        if not is_masked_error(exc):
+            return exc
+    return errors[0] if errors else None
+
+
 __all__ = [
     "Expectation",
     "HostError",
@@ -278,7 +292,9 @@ __all__ = [
     "assert_that",
     "expect",
     "expect_eq",
+    "is_masked_error",
     "json_equal",
     "known_bug",
     "matches_pattern",
+    "pick_primary_error",
 ]

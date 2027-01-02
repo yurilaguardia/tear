@@ -2071,3 +2071,594 @@ def test_lifecycle_phases_sync_hook_matrix(
         assert "async def" in target.error.message, (
             f"phase={phase} mode={mode} missing guidance: {target.error.message}"
         )
+
+
+def test_round_masked_bug_does_not_hide_unmasked_failure(tmp_path: Path) -> None:
+    # 1. Direct helper checks (both slot orders + deterministic masked-only fallback).
+    for masked_slot in (0, 1):
+        def _threaded_work(_app: None, idx: int, slot: int = masked_slot) -> int:
+            if idx == slot:
+                known_bug("duplicate")
+            expect_eq("balance", 0, 1)
+            return idx
+
+        with pytest.raises(AssertionError) as exc_info:
+            threaded_round(None, [0, 1], _threaded_work, barrier=True)
+        assert getattr(exc_info.value, "name", None) == "balance"
+
+        async def _check_async(slot: int = masked_slot) -> None:
+            async def _async_work(_app: None, idx: int) -> int:
+                await asyncio.sleep(0)
+                if idx == slot:
+                    known_bug("duplicate")
+                expect_eq("balance", 0, 1)
+                return idx
+
+            with pytest.raises(AssertionError) as async_exc:
+                await async_round(None, [0, 1], _async_work)
+            assert getattr(async_exc.value, "name", None) == "balance"
+
+        asyncio.run(_check_async())
+
+    # Deterministic masked-only fallback keeps slot 0.
+    def _all_masked(_app: None, idx: int) -> int:
+        known_bug(f"dup-{idx}")
+
+    with pytest.raises(AssertionError) as masked_exc:
+        threaded_round(None, [0, 1], _all_masked, barrier=True)
+    assert getattr(masked_exc.value, "name", None) == "dup-0"
+
+    # 2. In-process protocol checks across async def act, sync def returning coro, and threaded_round.
+    for mode in ("async", "lazy", "threaded"):
+        for masked_slot in (0, 1):
+            async def _apply_async(idx: int, slot: int = masked_slot) -> int:
+                await asyncio.sleep(0)
+                if idx == slot:
+                    known_bug("duplicate")
+                expect_eq("balance", 0, 1)
+                return idx
+
+            def _apply_sync(idx: int, slot: int = masked_slot) -> int:
+                if idx == slot:
+                    known_bug("duplicate")
+                expect_eq("balance", 0, 1)
+                return idx
+
+            class _RoundHost(Host[list[int], str, int, None]):
+                def open(self, ctx: HostCtx) -> list[int]:
+                    return []
+
+                if mode == "async":
+
+                    async def act(
+                        self, app: list[int], action: str, ctx: HostCtx
+                    ) -> int:
+                        idx = len(app)
+                        app.append(idx)
+                        return await _apply_async(idx)
+
+                elif mode == "lazy":
+
+                    def act(self, app: list[int], action: str, ctx: HostCtx) -> Any:
+                        idx = len(app)
+                        app.append(idx)
+                        return _apply_async(idx)
+
+                else:
+
+                    def act(self, app: list[int], action: str, ctx: HostCtx) -> int:
+                        return _apply_sync(0)
+
+                    def round(
+                        self, app: list[int], actions: list[str], ctx: HostCtx
+                    ) -> list[int]:
+                        return threaded_round(
+                            app,
+                            list(range(len(actions))),
+                            lambda _a, idx: _apply_sync(idx),
+                            barrier=True,
+                        )
+
+            class _RoundTest(Test[None, str]):
+                def info(self) -> TestInfo:
+                    return TestInfo(
+                        id=f"round-{mode}-{masked_slot}",
+                        hosts=[],
+                        concurrency=2,
+                        max_steps=1,
+                    )
+
+                def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                    return {"app": _RoundHost()}
+
+                def choices(self, w: World[None]) -> list[Choice[str]]:
+                    return [Choice.exact("transfer")]
+
+                def act(self, w: World[None], action: str) -> None:
+                    w.send("app", action)
+
+            sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+            replies = _run_requests(
+                _RoundTest(),
+                [
+                    (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                    (2, ActRequest(node="main", now_ns=10, action="transfer", schedules=sched2)),
+                    (3, ActRequest(node="main", now_ns=10, action="transfer", schedules=sched2)),
+                    (4, CloseRequest()),
+                ],
+            )
+            assert replies[0].ok is True
+            for r in (replies[1], replies[2]):
+                assert r.ok is False and r.failure is not None, (
+                    f"mode={mode} slot={masked_slot}: expected failure, got {r}"
+                )
+                assert r.failure.name == "balance", (
+                    f"mode={mode} slot={masked_slot}: masked bug hid balance: {r.failure}"
+                )
+                assert r.failure.known_bug is False
+            assert replies[3].ok is True
+
+    # 3. End-to-end with tear CLI under --masks skip and --replay --twice.
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        return
+
+    script = tmp_path / "round_priority_host.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import asyncio
+            import sys
+            from tear_host import (
+                Choice,
+                Host,
+                Test,
+                TestInfo,
+                expect_eq,
+                known_bug,
+                serve_tests,
+                threaded_round,
+            )
+
+            mode = sys.argv[1]
+            masked_slot = int(sys.argv[2])
+
+
+            async def apply_async(idx):
+                await asyncio.sleep(0)
+                if idx == masked_slot:
+                    known_bug("duplicate")
+                expect_eq("balance", 0, 1)
+                return idx
+
+
+            def apply_sync(idx):
+                if idx == masked_slot:
+                    known_bug("duplicate")
+                expect_eq("balance", 0, 1)
+                return idx
+
+
+            class Ledger(Host):
+                def open(self, ctx):
+                    return []
+
+                if mode == "async":
+                    async def act(self, jobs, action, ctx):
+                        idx = len(jobs)
+                        jobs.append(idx)
+                        return await apply_async(idx)
+                elif mode == "lazy":
+                    def act(self, jobs, action, ctx):
+                        idx = len(jobs)
+                        jobs.append(idx)
+                        return apply_async(idx)
+                else:
+                    def act(self, jobs, action, ctx):
+                        return apply_sync(0)
+
+                    def round(self, jobs, actions, ctx):
+                        return threaded_round(
+                            jobs,
+                            list(range(len(actions))),
+                            lambda _a, idx: apply_sync(idx),
+                            barrier=True,
+                        )
+
+
+            class Trial(Test):
+                def info(self):
+                    return TestInfo(id="ledger", hosts=["app"], concurrency=2, max_steps=1)
+
+                def hosts(self):
+                    return {"app": Ledger()}
+
+                def choices(self, w):
+                    return [Choice.exact("transfer")]
+
+                def act(self, w, action):
+                    w.send("app", action)
+
+
+            serve_tests(Trial())
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(src_dir)
+    )
+
+    for mode in ("async", "lazy", "threaded"):
+        for masked_slot in (0, 1):
+            host_cmd = f"{sys.executable} {script} {mode} {masked_slot}"
+            run = subprocess.run(
+                [
+                    str(tear_bin),
+                    "test",
+                    "--host",
+                    host_cmd,
+                    "--concurrency",
+                    "2",
+                    "--runs",
+                    "1",
+                    "--masks",
+                    "skip",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert run.returncode == 1, (
+                f"mode={mode} slot={masked_slot} passed under --masks skip: {run.stdout}\n{run.stderr}"
+            )
+            report = json.loads(run.stdout)
+            assert report["failure"]["origin"]["operator"] == "assert:balance", (
+                f"mode={mode} slot={masked_slot}: {report['failure']}"
+            )
+            token = report["failure"]["replayToken"]
+            replay = subprocess.run(
+                [
+                    str(tear_bin),
+                    "test",
+                    "--host",
+                    host_cmd,
+                    "--concurrency",
+                    "2",
+                    "--replay",
+                    token,
+                    "--twice",
+                    "--masks",
+                    "skip",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert replay.returncode == 1, (
+                f"mode={mode} slot={masked_slot} replay failed: {replay.stdout}\n{replay.stderr}"
+            )
+            replay_report = json.loads(replay.stdout)
+            assert replay_report["identical"] is True
+            assert replay_report["failure"]["origin"]["operator"] == "assert:balance"
+
+
+def test_direct_masked_bug_does_not_hide_background_or_callback_failure(
+    tmp_path: Path,
+) -> None:
+    modes = (
+        "plain",
+        "two-jobs",
+        "two-jobs-masked-first",
+        "act",
+        "callback",
+        "settle",
+        "sync-settle",
+        "open-callback",
+    )
+
+    def _check_label(label: str) -> None:
+        if label == "duplicate":
+            known_bug("duplicate")
+        expect_eq(label, 0, 1)
+
+    async def _job(label: str) -> None:
+        _check_label(label)
+
+    # 1. In-process protocol checks for every mode.
+    for mode in modes:
+
+        class _PriorityHost(Host[list[asyncio.Task[Any]], str, int, None]):
+            if mode == "open-callback":
+
+                async def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+                    asyncio.get_running_loop().call_soon(_check_label, "balance")
+                    await asyncio.sleep(0)
+                    known_bug("duplicate")
+
+            else:
+
+                def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+                    return []
+
+            async def act(
+                self, jobs: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+            ) -> int:
+                if mode == "callback":
+                    asyncio.get_running_loop().call_soon(_check_label, "balance")
+                    await asyncio.sleep(0)
+                elif mode == "two-jobs-masked-first":
+                    jobs.append(asyncio.create_task(_job("duplicate")))
+                    jobs.append(asyncio.create_task(_job("balance")))
+                    await asyncio.wait(jobs)
+                else:
+                    jobs.append(asyncio.create_task(_job("balance")))
+                    await asyncio.wait(jobs)
+                if mode in ("act", "callback"):
+                    known_bug("duplicate")
+                if mode == "two-jobs":
+                    jobs.append(asyncio.create_task(_job("duplicate")))
+                    await asyncio.wait(jobs)
+                return 1
+
+            if mode == "sync-settle":
+
+                def settle(self, jobs: list[asyncio.Task[Any]], ctx: HostCtx) -> None:
+                    if jobs:
+                        known_bug("duplicate")
+
+            else:
+
+                async def settle(
+                    self, jobs: list[asyncio.Task[Any]], ctx: HostCtx
+                ) -> None:
+                    if jobs and mode == "settle":
+                        known_bug("duplicate")
+
+        class _PriorityTest(Test[None, str]):
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"priority-{mode}", hosts=[], max_steps=1)
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"app": _PriorityHost()}
+
+            def choices(self, w: World[None]) -> list[Choice[str]]:
+                return [Choice.exact("transfer")]
+
+            def act(self, w: World[None], action: str) -> None:
+                w.send("app", action)
+
+        if mode == "open-callback":
+            replies = _run_requests(
+                _PriorityTest(),
+                [(1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir=""))],
+            )
+            failed = replies[0]
+        else:
+            replies = _run_requests(
+                _PriorityTest(),
+                [
+                    (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                    (2, ActRequest(node="main", now_ns=10, action="transfer")),
+                    (3, SettleRequest(node="main", now_ns=10)),
+                    (4, CloseRequest()),
+                ],
+            )
+            assert replies[0].ok is True
+            assert replies[3].ok is True, f"mode={mode} leaked error into close: {replies[3].error}"
+            failed = replies[1] if mode in ("act", "callback") else replies[2]
+
+        assert failed.ok is False and failed.failure is not None, (
+            f"mode={mode}: expected failure, got {failed}"
+        )
+        assert failed.failure.name == "balance", (
+            f"mode={mode}: masked bug hid balance: {failed.failure}"
+        )
+        assert failed.failure.known_bug is False
+
+    # 2. Multi-host settle: host 1 raises known_bug while host 2 raises unmasked error.
+    class _MaskedSettleHost(Host[dict[str, bool], str, int, None]):
+        def open(self, ctx: HostCtx) -> dict[str, bool]:
+            return {"armed": False}
+
+        def act(self, app: dict[str, bool], action: str, ctx: HostCtx) -> int:
+            app["armed"] = True
+            return 1
+
+        def settle(self, app: dict[str, bool], ctx: HostCtx) -> None:
+            if app["armed"]:
+                known_bug("duplicate")
+
+    class _UnmaskedSettleHost(Host[dict[str, bool], str, int, None]):
+        def open(self, ctx: HostCtx) -> dict[str, bool]:
+            return {"armed": False}
+
+        def act(self, app: dict[str, bool], action: str, ctx: HostCtx) -> int:
+            app["armed"] = True
+            return 1
+
+        def settle(self, app: dict[str, bool], ctx: HostCtx) -> None:
+            if app["armed"]:
+                expect_eq("balance", 0, 1)
+
+    class _MultiSettleTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="multi-settle", hosts=[], max_steps=1)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"first": _MaskedSettleHost(), "second": _UnmaskedSettleHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("go")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("first", action)
+            w.send("second", action)
+
+    ms_replies = _run_requests(
+        _MultiSettleTest(),
+        [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, ActRequest(node="main", now_ns=10, action="go")),
+            (3, SettleRequest(node="main", now_ns=10)),
+            (4, CloseRequest()),
+        ],
+    )
+    assert ms_replies[0].ok is True and ms_replies[1].ok is True
+    assert ms_replies[2].ok is False and ms_replies[2].failure is not None
+    assert ms_replies[2].failure.name == "balance"
+    assert ms_replies[2].failure.known_bug is False
+    assert ms_replies[3].ok is True
+
+    # 3. End-to-end with tear CLI under --masks skip and --replay --twice.
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        return
+
+    script = tmp_path / "priority_host.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import asyncio
+            import sys
+            from tear_host import Choice, Host, Test, TestInfo, expect_eq, known_bug, serve_tests
+
+            mode = sys.argv[1]
+
+
+            def check(label):
+                if label == "duplicate":
+                    known_bug("duplicate")
+                expect_eq(label, 0, 1)
+
+
+            async def job(label):
+                check(label)
+
+
+            class Ledger(Host):
+                if mode == "open-callback":
+                    async def open(self, ctx):
+                        asyncio.get_running_loop().call_soon(check, "balance")
+                        await asyncio.sleep(0)
+                        known_bug("duplicate")
+                else:
+                    def open(self, ctx):
+                        return []
+
+                async def act(self, jobs, action, ctx):
+                    if mode == "callback":
+                        asyncio.get_running_loop().call_soon(check, "balance")
+                        await asyncio.sleep(0)
+                    elif mode == "two-jobs-masked-first":
+                        jobs.append(asyncio.create_task(job("duplicate")))
+                        jobs.append(asyncio.create_task(job("balance")))
+                        await asyncio.wait(jobs)
+                    else:
+                        jobs.append(asyncio.create_task(job("balance")))
+                        await asyncio.wait(jobs)
+                    if mode in ("act", "callback"):
+                        known_bug("duplicate")
+                    if mode == "two-jobs":
+                        jobs.append(asyncio.create_task(job("duplicate")))
+                        await asyncio.wait(jobs)
+                    return 1
+
+                if mode == "sync-settle":
+                    def settle(self, jobs, ctx):
+                        if jobs:
+                            known_bug("duplicate")
+                else:
+                    async def settle(self, jobs, ctx):
+                        if jobs and mode == "settle":
+                            known_bug("duplicate")
+
+
+            class Trial(Test):
+                def info(self):
+                    return TestInfo(id="ledger", hosts=["app"], max_steps=1)
+
+                def hosts(self):
+                    return {"app": Ledger()}
+
+                def choices(self, w):
+                    return [Choice.exact("transfer")]
+
+                def act(self, w, action):
+                    w.send("app", action)
+
+
+            serve_tests(Trial())
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(src_dir)
+    )
+
+    for mode in modes:
+        host_cmd = f"{sys.executable} {script} {mode}"
+        run = subprocess.run(
+            [
+                str(tear_bin),
+                "test",
+                "--host",
+                host_cmd,
+                "--runs",
+                "1",
+                "--masks",
+                "skip",
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 1, (
+            f"mode={mode} passed under --masks skip: {run.stdout}\n{run.stderr}"
+        )
+        report = json.loads(run.stdout)
+        assert report["failure"]["origin"]["operator"] == "assert:balance", (
+            f"mode={mode}: {report['failure']}"
+        )
+        token = report["failure"]["replayToken"]
+        replay = subprocess.run(
+            [
+                str(tear_bin),
+                "test",
+                "--host",
+                host_cmd,
+                "--replay",
+                token,
+                "--twice",
+                "--masks",
+                "skip",
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert replay.returncode == 1, (
+            f"mode={mode} replay failed: {replay.stdout}\n{replay.stderr}"
+        )
+        replay_report = json.loads(replay.stdout)
+        assert replay_report["reproducedFailure"] is True
+        assert replay_report["divergence"] is None
+        if mode != "open-callback":
+            assert replay_report["identical"] is True
+        assert replay_report["failure"]["origin"]["operator"] == "assert:balance"
+

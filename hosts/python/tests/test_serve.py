@@ -2129,3 +2129,127 @@ def test_check_and_choices_block_in_place_state_mutations() -> None:
         assert all(r.ok for r in r_clean), (
             f"clean reads (in_choices={in_choices}) failed: {[r.error for r in r_clean if not r.ok]}"
         )
+
+
+def test_multi_host_round_and_multi_reply_unmasked_beats_masked() -> None:
+    # 1. Multi-host concurrent round: host A raises known_bug("dup"), host B raises unmasked balance.
+    class _HostA(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 0
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            known_bug("dup")
+
+    class _HostB(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 0
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            expect_eq("balance", 0, 1)
+            return "ok"
+
+    class _MultiHostRoundTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="multi-host-round", hosts=[], concurrency=2, max_steps=1)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"a": _HostA(), "b": _HostB()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("a"), Choice.exact("b")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send(action, action)
+
+    sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+    mh_replies = _run_requests(
+        _MultiHostRoundTest(),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="a", schedules=sched2)),
+            (3, ActRequest(node="main", now_ns=1_000, action="b", schedules=sched2)),
+            (4, CloseRequest()),
+        ],
+    )
+    assert mh_replies[0].ok is True
+    for r in (mh_replies[1], mh_replies[2]):
+        assert r.ok is False and r.failure is not None
+        assert r.failure.name == "balance"
+        assert r.failure.known_bug is False
+    assert mh_replies[3].ok is True
+
+    # 2. Multi-reply Test.reply: reply 0 raises known_bug("dup"), reply 1 raises unmasked balance.
+    class _OkHost(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 0
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            return action
+
+    class _MultiReplyTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="multi-reply", hosts=[], concurrency=2, max_steps=1)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"h": _OkHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("first"), Choice.exact("second")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("h", action)
+
+        def reply(self, w: World[None], sent: Sent, reply: JsonValue) -> None:
+            if reply == "first":
+                known_bug("dup")
+            expect_eq("balance", 0, 1)
+
+    mr_replies = _run_requests(
+        _MultiReplyTest(),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="first", schedules=sched2)),
+            (3, ActRequest(node="main", now_ns=1_000, action="second", schedules=sched2)),
+            (4, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (5, CloseRequest()),
+        ],
+    )
+    assert mr_replies[0].ok is True
+    assert mr_replies[1].ok is True
+    assert mr_replies[2].ok is True
+    assert mr_replies[3].ok is False and mr_replies[3].failure is not None
+    assert mr_replies[3].failure.name == "balance"
+    assert mr_replies[3].failure.known_bug is False
+    assert mr_replies[4].ok is True
+
+    # 3. _finish_reply: unmasked state-encoding error overrides masked known_bug from act.
+    class _BadStateAfterMaskedActTest(Test[Any, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="masked-then-bad-state", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"h": _OkHost()}
+
+        def state(self) -> Any:
+            return {"ok": True}
+
+        def choices(self, w: World[Any]) -> list[Choice[str]]:
+            return [Choice.exact("go")]
+
+        def act(self, w: World[Any], action: str) -> None:
+            w.state = {1, 2}  # non-JSON state -> encode_state raises unmasked TestFailure("state")
+            known_bug("dup")
+
+    bs_replies = _run_requests(
+        _BadStateAfterMaskedActTest(),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="go")),
+            (3, CloseRequest()),
+        ],
+    )
+    assert bs_replies[0].ok is True
+    assert bs_replies[1].ok is False and bs_replies[1].failure is not None
+    assert bs_replies[1].failure.name == "state"
+    assert bs_replies[1].failure.known_bug is False
+
