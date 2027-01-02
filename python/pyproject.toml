@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tear"
+version = "0.4.0"
+description = "Deterministic testing for real apps, distributed systems, and properties"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "tear-pbt==0.4.0",
+    "tear-host==0.4.0",
+    "tear-cli==0.4.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+py-modules = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
