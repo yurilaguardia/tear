@@ -875,18 +875,23 @@ fn plans_for(
             } else {
                 &missing
             };
-            let mut py_setup = python_host::PythonSetupCache::default();
+            let mut py_setup: Option<Result<python_host::PythonSetup, String>> = None;
             for path in discovered_py {
                 python_host::validate_utf8_path(path)?;
-                match py_setup.check(path) {
-                    Ok(py) => load_python_plans(path, Some(&py), py_filters, opts, &mut plans)?,
+                let setup = py_setup.get_or_insert_with(|| {
+                    let started = Instant::now();
+                    let result = python_host::check_python_setup();
+                    py_setup_elapsed += started.elapsed();
+                    result
+                });
+                match setup.as_ref().and_then(|s| s.for_script(path)) {
+                    Ok(py) => load_python_plans(path, Some(py), py_filters, opts, &mut plans)?,
                     Err(reason) => skipped.push(SkippedTarget {
                         target: python_host::display_python_path(path),
-                        reason,
+                        reason: reason.clone(),
                     }),
                 }
             }
-            py_setup_elapsed = py_setup.elapsed;
         }
     }
     if !filters.is_empty() {

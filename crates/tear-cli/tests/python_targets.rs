@@ -1475,7 +1475,7 @@ fn recheck_a_broken_install_old_python_empty_dir_and_local_module() {
     assert!(rep3["skipped"][0]["reason"]
         .as_str()
         .unwrap()
-        .contains("serve_tests"));
+        .contains("tear_host"));
 
     // 4a. Broken tear_host.py beside the test file -> error (exit 3), not skipped.
     let p4a = Project::new();
@@ -1540,4 +1540,143 @@ fn recheck_b_non_python_planning_still_counts_toward_time_budget() {
     assert_eq!(rep["status"], "unknown");
     assert_eq!(rep["runs"], 0);
     assert_eq!(rep["timeBudgetReached"], true);
+}
+
+#[test]
+fn recheck_a_hang_in_one_folder_is_error_not_global_skip() {
+    let (p, bin, tmp) = (Project::new(), tear_bin(), tempfile::tempdir().unwrap());
+    let venv = tmp.path().join("venv");
+    create_venv(&venv, true);
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    p.install("a/a.tear.py", PY_COUNTER);
+    p.install("a/tear_host.py", "import time\ntime.sleep(10)\n");
+    p.install("z/z.tear.py", PY_COUNTER);
+
+    let env = [
+        ("VIRTUAL_ENV", venv.as_os_str()),
+        ("TEAR_CALL_TIMEOUT_MS", OsStr::new("1000")),
+    ];
+    let out = run(
+        &bin,
+        p.path(),
+        &["test", "--bug-name", "skip", "--runs", "1"],
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains("a/a.tear.py"), "{}", said(&out));
+}
+
+#[test]
+fn recheck_a_venv_inside_test_folder_does_not_count_as_local_module() {
+    let bin = tear_bin();
+    let site_of = |venv: &Path| {
+        let q = "import sysconfig; print(sysconfig.get_path('purelib'))";
+        let out = Command::new(venv.join("bin/python3"))
+            .args(["-c", q])
+            .output()
+            .unwrap();
+        PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+    };
+
+    // 1. .venv in project root has a tear_host whose __init__.py raises ImportError -> skipped.
+    let p1 = Project::new();
+    p1.install("counter.tear.ts", fixtures::COUNTER);
+    p1.install("check.tear.py", PY_COUNTER);
+    let v1 = p1.path().join(".venv");
+    create_venv(&v1, false);
+    let pkg1 = site_of(&v1).join("tear_host");
+    std::fs::create_dir_all(&pkg1).unwrap();
+    std::fs::write(
+        pkg1.join("__init__.py"),
+        "raise ImportError('broken root venv')\n",
+    )
+    .unwrap();
+    let rep1 = run_json(
+        &bin,
+        p1.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", v1.as_os_str())],
+        0,
+    );
+    assert_eq!(rep1["testId"], "counter-ts");
+    assert_eq!(rep1["skipped"][0]["target"], "check.tear.py");
+    assert!(rep1["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("broken root venv"));
+
+    // 2. .venv in project root + .pth importing a startup module + incompatible PYTHONPATH tear_host.
+    let p2 = Project::new();
+    p2.install("counter.tear.ts", fixtures::COUNTER);
+    p2.install("check.tear.py", PY_COUNTER);
+    let v2 = p2.path().join(".venv");
+    create_venv(&v2, false);
+    let s2 = site_of(&v2);
+    std::fs::write(s2.join("startup_mod.py"), "X = 1\n").unwrap();
+    std::fs::write(s2.join("startup.pth"), "import startup_mod\n").unwrap();
+    let incompat = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(incompat.path().join("tear_host")).unwrap();
+    std::fs::write(
+        incompat.path().join("tear_host/__init__.py"),
+        "raise TypeError('unsupported operand')\n",
+    )
+    .unwrap();
+    let rep2 = run_json(
+        &bin,
+        p2.path(),
+        &["test", "--runs", "1"],
+        &[
+            ("VIRTUAL_ENV", v2.as_os_str()),
+            ("PYTHONPATH", incompat.path().as_os_str()),
+        ],
+        0,
+    );
+    assert_eq!(rep2["testId"], "counter-ts");
+    assert_eq!(rep2["skipped"][0]["target"], "check.tear.py");
+    assert!(rep2["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("TypeError"));
+
+    // 3. .venv in project root has no tear_host, .pth imports a module in site-packages -> skipped.
+    let rep3 = run_json(
+        &bin,
+        p2.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", v2.as_os_str())],
+        0,
+    );
+    assert_eq!(rep3["testId"], "counter-ts");
+    assert_eq!(rep3["skipped"][0]["target"], "check.tear.py");
+    assert!(rep3["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tear_host"));
+
+    // 4. .venv in project root has no tear_host, .pth adds project root and imports a root package.
+    let p4 = Project::new();
+    p4.install("counter.tear.ts", fixtures::COUNTER);
+    p4.install("check.tear.py", PY_COUNTER);
+    p4.install("rootpkg/__init__.py", "VALUE = 42\n");
+    let v4 = p4.path().join(".venv");
+    create_venv(&v4, false);
+    let s4 = site_of(&v4);
+    std::fs::write(
+        s4.join("rootpkg.pth"),
+        format!("{}\nimport rootpkg\n", p4.path().display()),
+    )
+    .unwrap();
+    let rep4 = run_json(
+        &bin,
+        p4.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", v4.as_os_str())],
+        0,
+    );
+    assert_eq!(rep4["testId"], "counter-ts");
+    assert_eq!(rep4["skipped"][0]["target"], "check.tear.py");
+    assert!(rep4["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tear_host"));
 }
