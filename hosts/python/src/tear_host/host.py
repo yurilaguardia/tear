@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
+from .failure import pick_primary_error
+
 _MASK64 = (1 << 64) - 1
 
 AppT = TypeVar("AppT")
@@ -75,7 +77,8 @@ def threaded_round(
 
     When `len(actions) > 1` and `barrier=True`, all worker threads synchronize on a
     `threading.Barrier` before invoking `fn` so concurrent operations genuinely race.
-    All threads are joined before re-raising the first exception (in action order).
+    All threads are joined before re-raising the primary exception (unmasked before
+    masked, in action order).
     """
     count = len(actions)
     if count == 0:
@@ -114,9 +117,9 @@ def threaded_round(
     for thread in started:
         thread.join()
 
-    for err in errors:
-        if err is not None:
-            raise err
+    primary = pick_primary_error([err for err in errors if err is not None])
+    if primary is not None:
+        raise primary
 
     return cast(list[ReplyT], results)
 
@@ -140,9 +143,11 @@ async def async_round(
         asyncio.create_task(_run_one(action)) for action in actions
     ]
     settled = await asyncio.gather(*tasks, return_exceptions=True)
-    for item in settled:
-        if isinstance(item, BaseException):
-            raise item
+    primary = pick_primary_error(
+        [item for item in settled if isinstance(item, BaseException)]
+    )
+    if primary is not None:
+        raise primary
     return cast(list[ReplyT], list(settled))
 
 
@@ -165,9 +170,11 @@ async def _await_round_items(items: list[Any]) -> list[Any]:
             indices.append(idx)
             tasks.append(asyncio.create_task(_await_one(item)))
     settled = await asyncio.gather(*tasks, return_exceptions=True)
-    for value in settled:
-        if isinstance(value, BaseException):
-            raise value
+    primary = pick_primary_error(
+        [value for value in settled if isinstance(value, BaseException)]
+    )
+    if primary is not None:
+        raise primary
     out = list(items)
     for idx, value in zip(indices, settled, strict=True):
         out[idx] = value
@@ -197,8 +204,8 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
       single actions and concurrent rounds), so synchronous code calling `asyncio.run(...)`
       works normally. They may return plain values, lazy coroutines/awaitables, or Futures
       already attached to the trial's own event loop; tear awaits them on the trial's event
-      loop. Hooks that call `asyncio.get_running_loop()`, `asyncio.create_task()`, or
-      `asyncio.gather()` must be declared `async def`.
+      loop. Declare hooks as `async def` as the portable way to call
+      `asyncio.get_running_loop()`, `asyncio.create_task()`, or `asyncio.gather()`.
     """
 
     def open(self, ctx: HostCtx) -> AppT | Awaitable[AppT]:
