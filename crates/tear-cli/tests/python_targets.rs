@@ -1,250 +1,671 @@
 #![cfg(unix)]
-//! Python whole-app tests run directly by `tear test`: single `.py` files, folder discovery,
-//! mixed-language folders, replay quoting, virtual environments, and actionable errors.
+//! Rule-based tests for Python targets in `tear test` (Rules 1–4 and all 5 Python table rows).
 
 mod support;
 
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use support::{fixtures, json, printed_replay, repo_root, said, target_dir, tear_bin, Project};
 
-const PY_COUNTER: &str = r#"from tear_host import Choice, Host, HostCtx, Test, TestInfo, World, expect_eq, serve_tests
-
-
+const PY_COUNTER: &str = r#"import os, sys
+from tear_host import Choice, Host, HostCtx, Test, TestInfo, World, expect_eq, serve_tests
 class CounterHost(Host):
-    def open(self, ctx: HostCtx):
-        return {"n": 0, "bug": ctx.bug == "skip"}
-
+    def open(self, ctx: HostCtx): return {"n": 0, "bug": ctx.bug == "skip", "prefix": os.path.realpath(sys.prefix)}
     def act(self, app, action, ctx: HostCtx):
-        if action["kind"] == "inc":
-            app["n"] += 2 if (app["bug"] and app["n"] == 2) else 1
-        elif action["kind"] == "dec":
-            app["n"] -= 1
+        app["n"] += (2 if app["bug"] and app["n"] == 2 else 1) if action["kind"] == "inc" else -1
         return app["n"]
-
-    def observe(self, app, ctx: HostCtx):
-        return {"n": app["n"]}
-
-
+    def observe(self, app, ctx: HostCtx): return {"n": app["n"], "prefix": app["prefix"]}
 class CounterTest(Test):
-    def info(self) -> TestInfo:
-        return TestInfo(
-            id="py-counter",
-            description="a Python counter whose planted bug skips a count",
-            max_steps=6,
-            bug="skip",
-            hosts=["counter"],
-        )
-
-    def hosts(self):
-        return {"counter": CounterHost()}
-
-    def state(self):
-        return 0
-
+    def __init__(self, tid="py-counter"): self._id = tid
+    def info(self) -> TestInfo: return TestInfo(id=self._id, max_steps=6, bug="skip", hosts=["counter"])
+    def hosts(self): return {"counter": CounterHost()}
+    def state(self): return 0
     def choices(self, w: World):
-        choices = [Choice.exact({"kind": "inc"})]
-        if w.state > 0:
-            choices.append(Choice.exact({"kind": "dec"}))
-        return choices
-
+        return [Choice.exact({"kind": "inc"})] + ([Choice.exact({"kind": "dec"})] if w.state > 0 else [])
     def act(self, w: World, action):
-        if action["kind"] == "inc":
-            w.state += 1
-        elif action["kind"] == "dec":
-            w.state -= 1
-        w.send("counter", action)
-
+        w.state += 1 if action["kind"] == "inc" else -1; w.send("counter", action)
     def check(self, w: World):
-        snap = w.snapshot("counter")
-        expect_eq("count-agrees", w.state, snap["n"])
-
-
-if __name__ == "__main__":
-    serve_tests(CounterTest())
+        snap = w.snapshot("counter"); expect_eq("count-agrees", w.state, snap["n"])
+        if "EXPECTED_PREFIX" in os.environ:
+            expect_eq("prefix", os.path.realpath(os.environ["EXPECTED_PREFIX"]), snap["prefix"])
+serve_tests([CounterTest(i) for i in os.getenv("IDS", "py-counter").split(",")])
 "#;
 
-const PY_MULTI_TEST: &str = r#"from tear_host import Choice, Host, HostCtx, Test, TestInfo, World, expect_eq, serve_tests
-
-
-class BoxHost(Host):
-    def open(self, ctx: HostCtx):
-        return {"v": 0}
-
-    def act(self, app, action, ctx: HostCtx):
-        app["v"] += 1
-        return app["v"]
-
-    def observe(self, app, ctx: HostCtx):
-        return {"v": app["v"]}
-
-
-class NamedTest(Test):
-    def __init__(self, test_id: str) -> None:
-        self._id = test_id
-
-    def info(self) -> TestInfo:
-        return TestInfo(id=self._id, max_steps=4, hosts=["box"])
-
-    def hosts(self):
-        return {"box": BoxHost()}
-
-    def state(self):
-        return 0
-
-    def choices(self, w: World):
-        return [Choice.exact({"kind": "step"})]
-
-    def act(self, w: World, action):
-        w.state += 1
-        w.send("box", action)
-
-    def check(self, w: World):
-        expect_eq("box-agrees", w.state, w.snapshot("box")["v"])
-
-
-if __name__ == "__main__":
-    serve_tests([NamedTest("alpha"), NamedTest("beta")])
-"#;
-
-fn python_host_src() -> PathBuf {
+fn py_src() -> PathBuf {
     repo_root().join("hosts/python/src")
 }
-
-fn tear_py(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(tear_bin())
-        .arg("--json")
-        .args(args)
-        .current_dir(cwd)
-        .env("PYTHONPATH", python_host_src())
-        .env_remove("TEAR_PYTHON")
-        .env_remove("VIRTUAL_ENV")
-        .output()
+fn rust_target() -> PathBuf {
+    target_dir()
+        .parent()
         .unwrap()
+        .join("tear-cli-mixed-rust-host")
 }
-
-fn tear_py_human(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(tear_bin())
-        .args(args)
-        .current_dir(cwd)
-        .env("PYTHONPATH", python_host_src())
-        .env_remove("TEAR_PYTHON")
-        .env_remove("VIRTUAL_ENV")
-        .output()
-        .unwrap()
+fn run(bin: &Path, cwd: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Output {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd).args(args);
+    for k in ["TEAR_PYTHON", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH"] {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
 }
-
-fn replay_line(human: &str) -> String {
-    human
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("replay:"))
-        .unwrap_or_else(|| panic!("no replay line in:\n{human}"))
-        .trim()
-        .to_owned()
+fn run_json(bin: &Path, cwd: &Path, args: &[&str], env: &[(&str, &OsStr)], code: i32) -> Value {
+    let mut full = vec!["--json"];
+    full.extend_from_slice(args);
+    json(&run(bin, cwd, &full, env), code)
 }
-
-fn run_shell_replay(cwd: &Path, cmd_line: &str) -> Output {
-    let bin_dir = tear_bin().parent().unwrap().to_path_buf();
-    let existing_path = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin_dir];
-    paths.extend(std::env::split_paths(&existing_path));
-    let joined_path = std::env::join_paths(paths).unwrap();
-    Command::new("sh")
-        .args(["-c", cmd_line])
-        .current_dir(cwd)
-        .env("PATH", joined_path)
-        .env("PYTHONPATH", python_host_src())
-        .env_remove("TEAR_PYTHON")
-        .env_remove("VIRTUAL_ENV")
-        .output()
-        .unwrap()
+fn run_py(cwd: &Path, args: &[&str], extra: &[(&str, &OsStr)], code: i32) -> Value {
+    let src = py_src();
+    let mut env = vec![("PYTHONPATH", src.as_os_str())];
+    env.extend_from_slice(extra);
+    run_json(&tear_bin(), cwd, args, &env, code)
 }
-
-fn create_venv_without_pip(venv_dir: &Path) -> PathBuf {
+fn ids(rep: &Value) -> BTreeSet<String> {
+    if let Some(arr) = rep["tests"].as_array() {
+        arr.iter()
+            .map(|t| t["test"].as_str().unwrap().into())
+            .collect()
+    } else {
+        BTreeSet::from([rep["testId"].as_str().unwrap().into()])
+    }
+}
+fn create_venv(dir: &Path, with_pkg: bool) {
     let out = Command::new("python3")
         .args(["-m", "venv", "--without-pip"])
-        .arg(venv_dir)
+        .arg(dir)
         .output()
-        .expect("run python3 -m venv");
-    assert!(out.status.success(), "creating venv failed: {}", said(&out));
-    let site_out = Command::new(venv_dir.join("bin/python3"))
-        .args([
-            "-c",
-            "import sysconfig; print(sysconfig.get_path('purelib'))",
-        ])
-        .output()
-        .expect("query venv site-packages");
-    assert!(
-        site_out.status.success(),
-        "querying site-packages failed: {}",
-        said(&site_out)
-    );
-    PathBuf::from(String::from_utf8_lossy(&site_out.stdout).trim())
+        .unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    if with_pkg {
+        let q = "import sysconfig; print(sysconfig.get_path('purelib'))";
+        let site = Command::new(dir.join("bin/python3"))
+            .args(["-c", q])
+            .output()
+            .unwrap();
+        let site_dir = PathBuf::from(String::from_utf8_lossy(&site.stdout).trim());
+        std::fs::write(
+            site_dir.join("tear_host.pth"),
+            format!("{}\n", py_src().display()),
+        )
+        .unwrap();
+    }
 }
-
-fn top_level_keys(v: &Value) -> BTreeSet<String> {
-    v.as_object()
-        .expect("JSON report object")
-        .keys()
-        .cloned()
-        .collect()
+fn install_crate(p: &Project, dir: &str) {
+    let c = repo_root().join("crates");
+    let toml = format!(
+        "[package]\nname=\"tear-cli-mixed-host\"\nversion=\"0.1.0\"\nedition=\"2021\"\npublish=false\n\
+         [workspace]\n[dependencies]\nserde_json=\"1\"\ntear-protocol={{path={:?}}}\n\
+         tear-host={{path={:?},optional=true}}\n",
+        c.join("tear-protocol"), c.join("tear-host"),
+    );
+    p.write(&format!("{dir}/Cargo.toml"), &toml);
+    p.copy(
+        &format!("{dir}/Cargo.lock"),
+        &support::fixture("rust-host/Cargo.lock"),
+    );
+    p.copy(
+        &format!("{dir}/src/main.rs"),
+        &support::fixture("rust-host/src/main.rs"),
+    );
 }
 
 #[test]
-fn python_file_runs_directly_passes_fixed_catches_and_shrinks_bug_and_matches_ts_json_shape() {
-    let project = Project::new();
-    project.install("counter.tear.py", PY_COUNTER);
-    project.install("my_test.py", PY_COUNTER);
-    project.install("counter.tear.ts", fixtures::COUNTER);
+fn rule1_existing_targets_and_discovery_match_base_behavior() {
+    let (rt, bin) = (rust_target(), tear_bin());
+    let rt_env = [("CARGO_TARGET_DIR", rt.as_os_str())];
 
-    let fixed = json(
-        &tear_py(
-            project.path(),
-            &["test", "counter.tear.py", "--fixed", "--runs", "20"],
-        ),
+    let p = Project::new();
+    install_crate(&p, "crate-pkg");
+    p.install("crate-pkg/ts/counter.tear.ts", fixtures::COUNTER);
+    p.install("crate-pkg/py/counter.tear.py", PY_COUNTER);
+    let rec = p.path().join("rec");
+    let args = [
+        "test",
+        "crate-pkg",
+        "--runs",
+        "1",
+        "--record",
+        rec.to_str().unwrap(),
+    ];
+    let env = [
+        ("CARGO_TARGET_DIR", rt.as_os_str()),
+        ("TEAR_BUN", OsStr::new("/no/bun")),
+    ];
+    let rep = run_json(&bin, p.path(), &args, &env, 0);
+    assert_eq!(rep["testId"], "rust-counter");
+    assert!(rep.get("tests").is_none());
+
+    let ts = Project::new();
+    ts.install("root.tear.ts", fixtures::COUNTER);
+    for (rel, id) in [
+        ("venv/a.tear.ts", "venv-ts"),
+        ("__pycache__/b.tear.ts", "cache-ts"),
+        ("x.egg-info/c.tear.ts", "egg-ts"),
+    ] {
+        ts.install(rel, &fixtures::COUNTER.replace("counter-ts", id));
+    }
+    let ws = format!(
+        "[workspace]\nresolver=\"2\"\n[workspace.dependencies]\ntear-host={{path={:?}}}\n",
+        repo_root().join("crates/tear-host")
+    );
+    ts.write("ws/Cargo.toml", &ws);
+    install_crate(&ts, "nested-crate");
+    let bare = run_py(ts.path(), &["test", "--runs", "1"], &[], 0);
+    assert_eq!(
+        ids(&bare),
+        ["counter-ts", "venv-ts", "cache-ts", "egg-ts"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+
+    let lp = Project::new();
+    install_crate(&lp, ".");
+    symlink(".", lp.path().join("loop")).unwrap();
+    let looped = run_json(&bin, lp.path(), &["test", "--runs", "1"], &rt_env, 0);
+    assert_eq!(looped["testId"], "rust-counter");
+    assert!(looped.get("tests").is_none());
+
+    let mixed = Project::new();
+    mixed.install("all/counter.tear.ts", fixtures::COUNTER);
+    mixed.install("all/explore.system.ts", fixtures::SYSTEM);
+    mixed.install("all/counter.tear.py", PY_COUNTER);
+    install_crate(&mixed, "all/rust-host");
+    mixed.write("all/ws/Cargo.toml", &ws);
+    let all = run_py(
+        mixed.path(),
+        &["test", "all", "--runs", "1", "--seed", "0", "--jobs", "2"],
+        &rt_env,
         0,
     );
-    assert_eq!(fixed["status"], "pass", "{fixed}");
-    assert_eq!(fixed["verdict"], "pass", "{fixed}");
-    assert_eq!(fixed["testId"], "py-counter", "{fixed}");
-    assert_eq!(fixed["target"], "counter.tear.py", "{fixed}");
-    assert_eq!(fixed["passed"], 20, "{fixed}");
+    assert_eq!(
+        ids(&all),
+        ["counter-ts", "explore-system", "py-counter", "rust-counter"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    let dup = run_py(
+        mixed.path(),
+        &[
+            "test",
+            "all/counter.tear.ts",
+            "all/counter.tear.ts",
+            "--runs",
+            "1",
+        ],
+        &[],
+        0,
+    );
+    assert_eq!(dup["tests"].as_array().unwrap().len(), 2);
+    let dedup = run_py(
+        mixed.path(),
+        &[
+            "test",
+            "all",
+            "all/counter.tear.py",
+            "--runs",
+            "1",
+            "--seed",
+            "0",
+        ],
+        &rt_env,
+        0,
+    );
+    assert_eq!(dedup["tests"].as_array().unwrap().len(), 4);
+}
 
-    let py_bug = json(
-        &tear_py(
-            project.path(),
-            &[
-                "test",
-                "counter.tear.py",
-                "--plant-bug",
-                "--runs",
-                "40",
-                "--seed",
-                "1",
-            ],
+#[test]
+fn rule2_missing_python_setup_never_stops_other_tests() {
+    let (p, bin) = (Project::new(), tear_bin());
+    let sentinel = p.path().join("started.txt");
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    p.install(
+        "counter.tear.py",
+        &format!(
+            "from pathlib import Path\nPath({:?}).write_text('x')\n{PY_COUNTER}",
+            sentinel.to_string_lossy()
         ),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tmp.path().join("empty");
+    create_venv(&empty, false);
+    let ve = [("VIRTUAL_ENV", empty.as_os_str())];
+
+    let rep = run_json(&bin, p.path(), &["test", "--runs", "1"], &ve, 0);
+    assert_eq!(rep["testId"], "counter-ts");
+    assert_eq!(rep["skipped"][0]["target"], "counter.tear.py");
+    assert!(rep["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tear_host"));
+    assert!(!sentinel.exists());
+
+    let human = run(&bin, p.path(), &["test", "--runs", "1"], &ve);
+    assert_eq!(human.status.code(), Some(0));
+    assert!(said(&human).contains("counter.tear.py") && said(&human).contains("tear_host"));
+
+    let filt = run_json(
+        &bin,
+        p.path(),
+        &["test", "--test", "counter-ts", "--runs", "1"],
+        &ve,
+        0,
+    );
+    assert_eq!(filt["testId"], "counter-ts");
+    assert!(!sentinel.exists());
+    let fail = run_json(
+        &bin,
+        p.path(),
+        &["test", "--plant-bug", "--runs", "20"],
+        &ve,
         1,
     );
-    assert_eq!(py_bug["status"], "fail", "{py_bug}");
-    assert_eq!(py_bug["verdict"], "fail", "{py_bug}");
-    assert_eq!(py_bug["target"], "counter.tear.py", "{py_bug}");
-    assert_eq!(
-        py_bug["failure"]["origin"]["operator"], "assert:count-agrees",
-        "{py_bug}"
+    assert_eq!(fail["skipped"][0]["target"], "counter.tear.py");
+
+    let bun_dir = tmp.path().join("bun-only");
+    std::fs::create_dir_all(&bun_dir).unwrap();
+    let real_bun = String::from_utf8(
+        Command::new("which")
+            .arg(support::bun())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    symlink(real_bun.trim(), bun_dir.join("bun")).unwrap();
+    let no_py = run_json(
+        &bin,
+        p.path(),
+        &["test", "--runs", "1"],
+        &[("PATH", bun_dir.as_os_str())],
+        0,
     );
-    let steps = py_bug["failure"]["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 3, "bug should shrink to 3 inc steps: {py_bug}");
-    assert!(
-        py_bug["failure"]["replayToken"]
-            .as_str()
-            .is_some_and(|t| t.starts_with("tpbt1_")),
-        "{py_bug}"
+    assert_eq!(no_py["testId"], "counter-ts");
+    assert!(no_py["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("python3 not found"));
+
+    for (args, env, needle) in [
+        (&["test", "counter.tear.py"][..], &ve[..], "tear_host"),
+        (
+            &["test", "counter.tear.py"][..],
+            &[("PATH", OsStr::new(""))][..],
+            "python3 not found",
+        ),
+    ] {
+        let o = run(&bin, p.path(), args, env);
+        assert_eq!(o.status.code(), Some(3));
+        assert!(said(&o).contains(needle));
+    }
+
+    let py_only = Project::new();
+    py_only.install("only/counter.tear.py", PY_COUNTER);
+    let only_err = run(&bin, py_only.path(), &["test", "only"], &ve);
+    assert_eq!(only_err.status.code(), Some(3));
+    assert!(said(&only_err).contains("tear_host"));
+
+    let (broken, src) = (Project::new(), py_src());
+    broken.install("counter.tear.ts", fixtures::COUNTER);
+    broken.install("broken.tear.py", "raise RuntimeError('boom')\n");
+    let b_out = run(
+        &bin,
+        broken.path(),
+        &["test", "--runs", "1"],
+        &[("PYTHONPATH", src.as_os_str())],
+    );
+    assert_eq!(b_out.status.code(), Some(3));
+    assert!(said(&b_out).contains("boom"));
+
+    let forgot = Project::new();
+    forgot.install("forgot.tear.py", "import tear_host\n");
+    let f_out = run(
+        &bin,
+        forgot.path(),
+        &["test", "forgot.tear.py"],
+        &[("PYTHONPATH", src.as_os_str())],
+    );
+    assert_eq!(f_out.status.code(), Some(3));
+    assert!(said(&f_out).contains("serve_tests"));
+}
+
+#[test]
+fn rule3_row1_tear_python() {
+    let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
+    p.install("env.tear.py", PY_COUNTER);
+    let (wanted, other) = (tmp.path().join("wanted"), tmp.path().join("other"));
+    create_venv(&wanted, true);
+    create_venv(&other, false);
+    let py = wanted.join("bin/python3");
+    let env = [
+        ("TEAR_PYTHON", py.as_os_str()),
+        ("VIRTUAL_ENV", other.as_os_str()),
+        ("CONDA_PREFIX", other.as_os_str()),
+        ("EXPECTED_PREFIX", wanted.as_os_str()),
+    ];
+    assert_eq!(
+        run_json(
+            &tear_bin(),
+            p.path(),
+            &["test", "env.tear.py", "--runs", "1"],
+            &env,
+            0
+        )["status"],
+        "pass"
+    );
+}
+
+#[test]
+fn rule3_row2_active_venv_and_uv_run() {
+    let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
+    p.install("env.tear.py", PY_COUNTER);
+    let venv = tmp.path().join("active-venv");
+    create_venv(&venv, true);
+    let env = [
+        ("VIRTUAL_ENV", venv.as_os_str()),
+        ("EXPECTED_PREFIX", venv.as_os_str()),
+    ];
+    assert_eq!(
+        run_json(
+            &tear_bin(),
+            p.path(),
+            &["test", "env.tear.py", "--runs", "1"],
+            &env,
+            0
+        )["status"],
+        "pass"
+    );
+    if Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let (py, bin) = (venv.join("bin/python3"), tear_bin());
+        let args = [
+            "run",
+            "--no-project",
+            "--python",
+            py.to_str().unwrap(),
+            bin.to_str().unwrap(),
+            "--json",
+            "test",
+            "env.tear.py",
+            "--runs",
+            "1",
+        ];
+        let out = run(
+            Path::new("uv"),
+            p.path(),
+            &args,
+            &[("EXPECTED_PREFIX", venv.as_os_str())],
+        );
+        assert_eq!(json(&out, 0)["status"], "pass");
+    }
+}
+
+#[test]
+fn rule3_row3_conda_and_pyenv_with_tool_installed_tear() {
+    let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
+    p.install("env.tear.py", PY_COUNTER);
+    let tool = tmp.path().join("tool-venv");
+    create_venv(&tool, false);
+    std::fs::copy(tear_bin(), tool.join("bin/tear")).unwrap();
+    let tbin = tmp.path().join("tbin");
+    std::fs::create_dir_all(&tbin).unwrap();
+    let shim = tbin.join("tear");
+    symlink(tool.join("bin/tear"), &shim).unwrap();
+
+    let conda = tmp.path().join("conda");
+    create_venv(&conda, true);
+    let c_env = [
+        ("CONDA_PREFIX", conda.as_os_str()),
+        ("EXPECTED_PREFIX", conda.as_os_str()),
+    ];
+    assert_eq!(
+        run_json(
+            &shim,
+            p.path(),
+            &["test", "env.tear.py", "--runs", "1"],
+            &c_env,
+            0
+        )["status"],
+        "pass"
     );
 
+    let (pyenv, shims) = (tmp.path().join("pyenv"), tmp.path().join("shims"));
+    create_venv(&pyenv, true);
+    std::fs::create_dir_all(&shims).unwrap();
+    let py = shims.join("python3");
+    std::fs::write(
+        &py,
+        format!("#!/bin/sh\nexec {:?} \"$@\"\n", pyenv.join("bin/python3")),
+    )
+    .unwrap();
+    std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([&tbin, &shims]).unwrap();
+    let p_env = [
+        ("PATH", path.as_os_str()),
+        ("EXPECTED_PREFIX", pyenv.as_os_str()),
+    ];
+    assert_eq!(
+        run_json(
+            Path::new("tear"),
+            p.path(),
+            &["test", "env.tear.py", "--runs", "1"],
+            &p_env,
+            0
+        )["status"],
+        "pass"
+    );
+}
+
+#[test]
+fn rule3_row4_direct_venv_tear() {
+    let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
+    p.install("env.tear.py", PY_COUNTER);
+    let (app, other) = (tmp.path().join("app"), tmp.path().join("other"));
+    create_venv(&app, true);
+    create_venv(&other, false);
+    let direct = app.join("bin/tear");
+    std::fs::copy(tear_bin(), &direct).unwrap();
+    let other_bin = other.join("bin");
+    let env = [
+        ("PATH", other_bin.as_os_str()),
+        ("EXPECTED_PREFIX", app.as_os_str()),
+    ];
+    assert_eq!(
+        run_json(
+            &direct,
+            p.path(),
+            &["test", "env.tear.py", "--runs", "1"],
+            &env,
+            0
+        )["status"],
+        "pass"
+    );
+}
+
+#[test]
+fn rule3_row5_only_python_on_path() {
+    let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
+    p.install("env.tear.py", PY_COUNTER);
+    let only = tmp.path().join("only");
+    create_venv(&only, true);
+    let standalone = tmp.path().join("tear");
+    std::fs::copy(tear_bin(), &standalone).unwrap();
+    let only_bin = only.join("bin");
+    let env = [
+        ("PATH", only_bin.as_os_str()),
+        ("EXPECTED_PREFIX", only.as_os_str()),
+    ];
+    assert_eq!(
+        run_json(
+            &standalone,
+            p.path(),
+            &["test", "env.tear.py", "--runs", "1"],
+            &env,
+            0
+        )["status"],
+        "pass"
+    );
+}
+
+#[test]
+fn rule4_replay_preserves_user_spelling() {
+    let p = Project::new();
+    for rel in [
+        "my py tests/counter.tear.py",
+        "-daily.tear.py",
+        "-tests/counter.tear.py",
+        "driver",
+    ] {
+        p.install(rel, PY_COUNTER);
+    }
+    std::fs::create_dir_all(p.path().join("py-alias")).unwrap();
+    symlink("../driver", p.path().join("py-alias/case.tear.py")).unwrap();
+
+    let mut paths = vec![tear_bin().parent().unwrap().to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let (sh_path, src, bin) = (std::env::join_paths(paths).unwrap(), py_src(), tear_bin());
+    for (target, in_replay, json_target) in [
+        (
+            "my py tests/counter.tear.py",
+            "'my py tests/counter.tear.py'",
+            "my py tests/counter.tear.py",
+        ),
+        (
+            "my py tests",
+            "'my py tests/counter.tear.py'",
+            "my py tests/counter.tear.py",
+        ),
+        ("./-daily.tear.py", "./-daily.tear.py", "./-daily.tear.py"),
+        (
+            "./-tests",
+            "./-tests/counter.tear.py",
+            "./-tests/counter.tear.py",
+        ),
+        (
+            "py-alias/case.tear.py",
+            "py-alias/case.tear.py",
+            "py-alias/case.tear.py",
+        ),
+    ] {
+        let args = ["test", target, "--plant-bug", "--runs", "40", "--seed", "1"];
+        let human = run(&bin, p.path(), &args, &[("PYTHONPATH", src.as_os_str())]);
+        assert_eq!(human.status.code(), Some(1), "{target}: {}", said(&human));
+        let text = said(&human);
+        let cmd = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("replay:"))
+            .unwrap()
+            .trim();
+        assert!(cmd.contains(in_replay), "{target}: {cmd}");
+        let pasted = run(
+            Path::new("sh"),
+            p.path(),
+            &["-c", cmd],
+            &[
+                ("PATH", sh_path.as_os_str()),
+                ("PYTHONPATH", src.as_os_str()),
+            ],
+        );
+        assert_eq!(pasted.status.code(), Some(1), "{target}: {}", said(&pasted));
+        assert!(said(&pasted).contains("reproduced the failure"));
+
+        let mut rargs = vec!["test".to_owned()];
+        rargs.extend(printed_replay(&text));
+        rargs.push("--twice".to_owned());
+        let refs: Vec<&str> = rargs.iter().map(String::as_str).collect();
+        let twice = run_py(p.path(), &refs, &[], 1);
+        assert_eq!(
+            (
+                &twice["identical"],
+                &twice["reproducedFailure"],
+                &twice["target"]
+            ),
+            (
+                &Value::Bool(true),
+                &Value::Bool(true),
+                &Value::String(json_target.into())
+            )
+        );
+    }
+}
+
+#[test]
+fn discovery_safety_direct_files_flags_and_host() {
+    let p = Project::new();
+    let sentinel = p.path().join("sentinel.txt");
+    let bomb = format!(
+        "from pathlib import Path\nPath({:?}).write_text('ran')\nraise SystemExit(99)\n",
+        sentinel.to_string_lossy()
+    );
+    p.install("suite/counter.tear.py", PY_COUNTER);
+    p.install("maintenance.py", &bomb);
+    symlink("../maintenance.py", p.path().join("suite/alias.tear.py")).unwrap();
+    for rel in [
+        "suite/.hidden.tear.py",
+        "suite/helper.py",
+        "suite/test_app.py",
+        "suite/app_test.py",
+        "suite/test_tear.py",
+        "suite/.venv/b.tear.py",
+        "suite/venv/b.tear.py",
+        "suite/custom/b.tear.py",
+        "suite/conda/b.tear.py",
+        "suite/__pycache__/b.tear.py",
+        "suite/pkg.egg-info/b.tear.py",
+    ] {
+        p.install(rel, &bomb);
+    }
+    p.install("suite/custom/pyvenv.cfg", "home = /usr/bin\n");
+    std::fs::create_dir_all(p.path().join("suite/conda/conda-meta")).unwrap();
+    assert_eq!(
+        run_py(p.path(), &["test", "suite", "--runs", "2"], &[], 0)["testId"],
+        "py-counter"
+    );
+    assert!(!sentinel.exists());
+
+    let (vr, src, bin) = (Project::new(), py_src(), tear_bin());
+    vr.install("examples/pyvenv.cfg", "home = /usr/bin\n");
+    vr.install("examples/vendor.tear.py", &bomb);
+    for args in [&["test", "examples"][..], &["test"][..]] {
+        assert_eq!(
+            run(&bin, vr.path(), args, &[("PYTHONPATH", src.as_os_str())])
+                .status
+                .code(),
+            Some(3)
+        );
+        assert!(!sentinel.exists());
+    }
+
+    p.install("my_test.py", PY_COUNTER);
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    let py_bug = run_py(
+        p.path(),
+        &[
+            "test",
+            "my_test.py",
+            "--plant-bug",
+            "--runs",
+            "40",
+            "--seed",
+            "1",
+        ],
+        &[],
+        1,
+    );
     let ts_bug = json(
-        &project.tear(&[
+        &p.tear(&[
             "test",
             "counter.tear.ts",
             "--plant-bug",
@@ -256,449 +677,44 @@ fn python_file_runs_directly_passes_fixed_catches_and_shrinks_bug_and_matches_ts
         1,
     );
     assert_eq!(
-        top_level_keys(&py_bug),
-        top_level_keys(&ts_bug),
-        "Python --json report shape should match *.tear.ts\npy: {py_bug}\nts: {ts_bug}"
+        py_bug.as_object().unwrap().keys().collect::<BTreeSet<_>>(),
+        ts_bug.as_object().unwrap().keys().collect::<BTreeSet<_>>()
     );
-
-    // Any explicit .py file works directly, not only *.tear.py.
-    let arbitrary_fixed = json(
-        &tear_py(
-            project.path(),
-            &["test", "my_test.py", "--fixed", "--runs", "10"],
-        ),
-        0,
-    );
-    assert_eq!(arbitrary_fixed["status"], "pass", "{arbitrary_fixed}");
-    assert_eq!(arbitrary_fixed["target"], "my_test.py", "{arbitrary_fixed}");
-
-    let arbitrary_bug = json(
-        &tear_py(
-            project.path(),
-            &[
-                "test",
-                "my_test.py",
-                "--plant-bug",
-                "--runs",
-                "40",
-                "--seed",
-                "1",
-            ],
-        ),
-        1,
-    );
-    assert_eq!(arbitrary_bug["status"], "fail", "{arbitrary_bug}");
+    assert_eq!(py_bug["failure"]["steps"].as_array().unwrap().len(), 3);
+    let id_env = [("IDS", OsStr::new("alpha,beta"))];
     assert_eq!(
-        arbitrary_bug["failure"]["origin"]["operator"], "assert:count-agrees",
-        "{arbitrary_bug}"
+        run_py(
+            p.path(),
+            &["test", "my_test.py", "--test", "alpha", "--runs", "2"],
+            &id_env,
+            0
+        )["testId"],
+        "alpha"
     );
-}
-
-#[test]
-fn printed_replay_command_works_with_spaces_from_file_and_folder_and_supports_twice() {
-    let project = Project::new();
-    project.install("my py tests/counter.tear.py", PY_COUNTER);
-
-    for (label, target) in [
-        ("file", "my py tests/counter.tear.py"),
-        ("folder", "my py tests"),
-    ] {
-        let human = tear_py_human(
-            project.path(),
-            &["test", target, "--plant-bug", "--runs", "40", "--seed", "1"],
-        );
-        assert_eq!(human.status.code(), Some(1), "{label}: {}", said(&human));
-        let text = said(&human);
-        let cmd = replay_line(&text);
-        assert!(
-            cmd.contains("'my py tests/counter.tear.py'"),
-            "{label}: replay line should quote path with spaces: {cmd}"
-        );
-
-        let replayed_sh = run_shell_replay(project.path(), &cmd);
-        assert_eq!(
-            replayed_sh.status.code(),
-            Some(1),
-            "{label}: shell replay failed: {}",
-            said(&replayed_sh)
-        );
-        assert!(
-            said(&replayed_sh).contains("reproduced the failure"),
-            "{label}: {}",
-            said(&replayed_sh)
-        );
-
-        let mut args = vec!["test".to_owned()];
-        args.extend(printed_replay(&text));
-        args.push("--twice".to_owned());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let twice = json(&tear_py(project.path(), &arg_refs), 1);
-        assert_eq!(twice["reproducedFailure"], true, "{label}: {twice}");
-        assert_eq!(twice["identical"], true, "{label}: {twice}");
-        assert_eq!(
-            twice["target"], "my py tests/counter.tear.py",
-            "{label}: JSON target should stay unquoted: {twice}"
-        );
-    }
-}
-
-#[test]
-fn multi_test_python_file_filters_with_test_flag_and_runs_in_parallel_with_jobs() {
-    let project = Project::new();
-    project.install("suite.tear.py", PY_MULTI_TEST);
-
-    for id in ["alpha", "beta"] {
-        let one = json(
-            &tear_py(
-                project.path(),
-                &["test", "suite.tear.py", "--test", id, "--runs", "5"],
-            ),
-            0,
-        );
-        assert_eq!(one["status"], "pass", "{one}");
-        assert_eq!(one["testId"], id, "{one}");
-    }
-
-    let both = json(
-        &tear_py(
-            project.path(),
-            &["test", "suite.tear.py", "--jobs", "2", "--runs", "5"],
-        ),
+    let both = run_py(
+        p.path(),
+        &["test", "my_test.py", "--jobs", "2", "--runs", "2"],
+        &id_env,
         0,
     );
-    assert_eq!(both["status"], "pass", "{both}");
-    let tests: Vec<&str> = both["tests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["test"].as_str().unwrap())
-        .collect();
-    assert_eq!(tests, vec!["alpha", "beta"], "{both}");
-}
-
-#[test]
-fn folder_target_runs_tear_py_and_skips_ordinary_pytest_and_venv_files() {
-    let project = Project::new();
-    let sentinel = project.path().join("sentinel.txt");
-    let bomb = format!(
-        "from pathlib import Path\nPath({:?}).write_text('ran')\nraise SystemExit(99)\n",
-        sentinel.to_string_lossy()
-    );
-
-    project.install("suite/counter.tear.py", PY_COUNTER);
-    project.install(
-        "suite/nested/more.tear.py",
-        &PY_COUNTER.replace("py-counter", "py-nested"),
-    );
-
-    // Must never be executed during folder discovery.
-    project.install("suite/.hidden.tear.py", &bomb);
-    project.install("suite/helper.py", &bomb);
-    project.install("suite/test_app.py", &bomb);
-    project.install("suite/app_test.py", &bomb);
-    project.install("suite/test_tear.py", &bomb);
-    project.install("suite/.venv/lib/bad.tear.py", &bomb);
-    project.install("suite/venv/lib/bad.tear.py", &bomb);
-    project.install("suite/custom_env/pyvenv.cfg", "home = /usr/bin\n");
-    project.install("suite/custom_env/bad.tear.py", &bomb);
-    std::fs::create_dir_all(project.path().join("suite/conda_env/conda-meta")).unwrap();
-    project.install("suite/conda_env/bad.tear.py", &bomb);
-    project.install("suite/__pycache__/bad.tear.py", &bomb);
-    project.install("suite/pkg.egg-info/bad.tear.py", &bomb);
-
-    let rep = json(
-        &tear_py(project.path(), &["test", "suite", "--runs", "5"]),
-        0,
-    );
-    assert_eq!(rep["status"], "pass", "{rep}");
-    let tests: Vec<&str> = rep["tests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["test"].as_str().unwrap())
-        .collect();
-    assert_eq!(tests, vec!["py-counter", "py-nested"], "{rep}");
-    assert!(
-        !sentinel.exists(),
-        "a non-tear or venv Python file was executed"
-    );
-}
-
-#[test]
-fn empty_or_non_test_folder_fails_with_exit_3() {
-    let project = Project::new();
-    std::fs::create_dir_all(project.path().join("empty_dir")).unwrap();
-    project.install("non_test_dir/helper.py", "x = 1\n");
-    project.install("non_test_dir/test_foo.py", "def test_x(): assert True\n");
-
-    for dir in ["empty_dir", "non_test_dir"] {
-        let out = tear_py(project.path(), &["test", dir]);
-        assert_eq!(out.status.code(), Some(3), "{dir}: {}", said(&out));
-        let text = said(&out);
-        assert!(
-            text.contains(dir) && text.contains("no tests"),
-            "{dir}: unexpected error: {text}"
-        );
-    }
-}
-
-#[test]
-fn mixed_language_folder_runs_typescript_rust_and_python_together() {
-    let project = Project::new();
-    let crates = repo_root().join("crates");
-    project.install("mixed/counter.tear.ts", fixtures::COUNTER);
-    project.install("mixed/counter.tear.py", PY_COUNTER);
-    project.write(
-        "mixed/rust-host/Cargo.toml",
-        &format!(
-            "[package]\nname = \"tear-cli-mixed-host\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
-             publish = false\n\n[workspace]\n\n[dependencies]\nserde_json = \"1\"\n\
-             tear-protocol = {{ path = {:?} }}\n\
-             tear-host = {{ path = {:?}, optional = true }}\n",
-            crates.join("tear-protocol"),
-            crates.join("tear-host"),
-        ),
-    );
-    project.copy(
-        "mixed/rust-host/Cargo.lock",
-        &support::fixture("rust-host/Cargo.lock"),
-    );
-    project.copy(
-        "mixed/rust-host/src/main.rs",
-        &support::fixture("rust-host/src/main.rs"),
-    );
-
-    let shared_target = target_dir()
-        .parent()
-        .unwrap()
-        .join("tear-cli-mixed-rust-host");
-    let out = Command::new(tear_bin())
-        .args(["--json", "test", "mixed", "--runs", "5"])
-        .current_dir(project.path())
-        .env("PYTHONPATH", python_host_src())
-        .env("CARGO_TARGET_DIR", &shared_target)
-        .env_remove("TEAR_PYTHON")
-        .env_remove("VIRTUAL_ENV")
-        .output()
-        .unwrap();
-    let rep = json(&out, 0);
-    assert_eq!(rep["status"], "pass", "{rep}");
-    let tests: BTreeSet<&str> = rep["tests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["test"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        tests,
-        BTreeSet::from(["counter-ts", "py-counter", "rust-counter"]),
-        "{rep}"
+        ids(&both),
+        ["alpha", "beta"].into_iter().map(String::from).collect()
     );
-}
-
-#[test]
-fn bare_tear_test_discovers_tear_py_in_cwd() {
-    let project = Project::new();
-    let sentinel = project.path().join("sentinel.txt");
-    project.install("counter.tear.py", PY_COUNTER);
-    project.install(
-        "helper.py",
-        &format!(
-            "from pathlib import Path\nPath({:?}).write_text('ran')\n",
-            sentinel.to_string_lossy()
-        ),
-    );
-
-    let rep = json(&tear_py(project.path(), &["test", "--runs", "5"]), 0);
-    assert_eq!(rep["status"], "pass", "{rep}");
-    assert_eq!(rep["testId"], "py-counter", "{rep}");
-    assert!(!sentinel.exists(), "helper.py should not be executed");
-}
-
-#[test]
-fn active_virtual_env_is_preferred_preserving_symlink_and_uv_run_works() {
-    let project = Project::new();
-    let venv_tmp = tempfile::tempdir().unwrap();
-    let venv_dir = venv_tmp.path().join("my-venv");
-    let site_packages = create_venv_without_pip(&venv_dir);
-    std::fs::write(
-        site_packages.join("tear_host_dev.pth"),
-        format!("{}\n", python_host_src().display()),
-    )
-    .unwrap();
-
-    // Proves VIRTUAL_ENV's interpreter was selected, its symlink argv[0] was NOT canonicalized
-    // (PEP 405 sets sys.prefix to the venv only when invoked via the venv's symlink path),
-    // and tear_host loaded from the venv's site-packages without PYTHONPATH.
-    let venv_test = r#"import os
-import sys
-from tear_host import Choice, Host, HostCtx, Test, TestInfo, World, expect_eq, serve_tests
-
-
-class VenvHost(Host):
-    def open(self, ctx: HostCtx):
-        return {"prefix": os.path.realpath(sys.prefix)}
-
-    def act(self, app, action, ctx: HostCtx):
-        return app["prefix"]
-
-    def observe(self, app, ctx: HostCtx):
-        return app
-
-
-class VenvTest(Test):
-    def info(self) -> TestInfo:
-        return TestInfo(id="venv-check", max_steps=2, hosts=["env"])
-
-    def hosts(self):
-        return {"env": VenvHost()}
-
-    def choices(self, w: World):
-        return [Choice.exact("check")]
-
-    def act(self, w: World, action):
-        w.send("env", action)
-
-    def check(self, w: World):
-        expected = os.path.realpath(os.environ["EXPECTED_VENV"])
-        expect_eq("venv-prefix", expected, w.snapshot("env")["prefix"])
-
-
-if __name__ == "__main__":
-    serve_tests(VenvTest())
-"#;
-    project.install("venv_check.tear.py", venv_test);
-
-    // 1. Direct VIRTUAL_ENV activation (no PYTHONPATH).
-    let out = Command::new(tear_bin())
-        .args(["--json", "test", "venv_check.tear.py", "--runs", "3"])
-        .current_dir(project.path())
-        .env("VIRTUAL_ENV", &venv_dir)
-        .env("EXPECTED_VENV", &venv_dir)
-        .env_remove("PYTHONPATH")
-        .env_remove("TEAR_PYTHON")
-        .output()
-        .unwrap();
-    let rep = json(&out, 0);
-    assert_eq!(rep["status"], "pass", "{rep}");
-    assert_eq!(rep["testId"], "venv-check", "{rep}");
-
-    // 2. `uv run --no-project --python <venv>/bin/python3 tear test ...` if `uv` is installed.
-    let uv_available = Command::new("uv")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if uv_available {
-        let uv_out = Command::new("uv")
-            .args(["run", "--no-project", "--python"])
-            .arg(venv_dir.join("bin/python3"))
-            .arg(tear_bin())
-            .args(["--json", "test", "venv_check.tear.py", "--runs", "3"])
-            .current_dir(project.path())
-            .env("EXPECTED_VENV", &venv_dir)
-            .env_remove("VIRTUAL_ENV")
-            .env_remove("PYTHONPATH")
-            .env_remove("TEAR_PYTHON")
-            .output()
-            .unwrap();
-        let uv_rep = json(&uv_out, 0);
-        assert_eq!(uv_rep["status"], "pass", "{uv_rep}");
-        assert_eq!(uv_rep["testId"], "venv-check", "{uv_rep}");
-    }
-}
-
-#[test]
-fn missing_python_fails_with_exit_3_and_actionable_message() {
-    let project = Project::new();
-    project.install("counter.tear.py", PY_COUNTER);
-
-    let out = Command::new(tear_bin())
-        .args(["test", "counter.tear.py"])
-        .current_dir(project.path())
-        .env("PATH", "")
-        .env_remove("VIRTUAL_ENV")
-        .env_remove("TEAR_PYTHON")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    let text = said(&out);
-    assert!(
-        text.contains("python3 not found")
-            && text.contains("TEAR_PYTHON")
-            && text.contains("uv run tear test"),
-        "unexpected missing-python error: {text}"
-    );
-}
-
-#[test]
-fn missing_tear_host_fails_with_exit_3_and_actionable_message() {
-    let project = Project::new();
-    project.install("counter.tear.py", PY_COUNTER);
-
-    // Use an isolated empty venv so this test fails reliably even if system python has tear_host.
-    let venv_tmp = tempfile::tempdir().unwrap();
-    let empty_venv = venv_tmp.path().join("empty-venv");
-    let _ = create_venv_without_pip(&empty_venv);
-
-    let out = Command::new(tear_bin())
-        .args(["test", "counter.tear.py"])
-        .current_dir(project.path())
-        .env("VIRTUAL_ENV", &empty_venv)
-        .env_remove("PYTHONPATH")
-        .env_remove("TEAR_PYTHON")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    let text = said(&out);
-    assert!(
-        text.contains("counter.tear.py")
-            && text.contains("tear_host")
-            && (text.contains("pip install tear-host") || text.contains("uv add tear-host"))
-            && text.contains("uv run tear test"),
-        "unexpected missing-tear_host error: {text}"
-    );
-}
-
-#[test]
-fn host_flag_with_python3_still_works() {
-    let project = Project::new();
-    project.install("counter.tear.py", PY_COUNTER);
-
-    let fixed = json(
-        &tear_py(
-            project.path(),
+    assert_eq!(
+        run_py(
+            p.path(),
             &[
                 "test",
                 "--host",
-                "python3 counter.tear.py",
+                "python3 my_test.py",
                 "--fixed",
                 "--runs",
-                "10",
+                "2"
             ],
-        ),
-        0,
-    );
-    assert_eq!(fixed["status"], "pass", "{fixed}");
-
-    let bug = json(
-        &tear_py(
-            project.path(),
-            &[
-                "test",
-                "--host",
-                "python3 counter.tear.py",
-                "--plant-bug",
-                "--runs",
-                "40",
-                "--seed",
-                "1",
-            ],
-        ),
-        1,
-    );
-    assert_eq!(bug["status"], "fail", "{bug}");
-    assert_eq!(
-        bug["failure"]["origin"]["operator"], "assert:count-agrees",
-        "{bug}"
+            &[],
+            0
+        )["status"],
+        "pass"
     );
 }

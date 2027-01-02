@@ -353,7 +353,7 @@ OPTIONS:
 
 ENVIRONMENT:
   TEAR_PYTHON           Python interpreter for *.tear.py / .py targets (default: VIRTUAL_ENV,
-                        sibling venv, or python3 on PATH)
+                        direct venv, CONDA_PREFIX, or python3 on PATH)
   TEAR_CALL_TIMEOUT_MS  Per-call host reply timeout in milliseconds (default: 10000, max: 86400000)
   TEAR_OPEN_TIMEOUT_MS  Timeout for a fresh host's first open in milliseconds (default: 120000,
                         max: 86400000)

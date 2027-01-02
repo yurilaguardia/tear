@@ -1,7 +1,7 @@
 //! `tear test`: runs tests. Each target (a *.tear.ts file, a system or component, a Rust crate,
 //! or a host command) is listed once, then its tests run in parallel up to `--jobs`.
 
-use super::python_host::PythonHost;
+use super::python_host::{self, PythonHost};
 use super::rust_host::CrateHost;
 use super::system_cmd::{data_dir, max_steps_flag, SystemFile, SystemMode, SystemOpts};
 use super::test_format as fmt;
@@ -119,6 +119,11 @@ impl Default for Opts {
     }
 }
 
+struct SkippedTarget {
+    target: String,
+    reason: String,
+}
+
 /// A test to run, with the target that serves it.
 struct Plan {
     id: String,
@@ -138,7 +143,8 @@ enum PlanKind {
         test: TestInfo,
     },
     Python {
-        host: Arc<PythonHost>,
+        command: tear_run::HostCommand,
+        display: String,
         test: TestInfo,
     },
     Host {
@@ -173,7 +179,7 @@ impl Plan {
     fn posix_target(&self) -> Cow<'_, str> {
         match &self.kind {
             PlanKind::Host { command, .. } => Cow::Owned(shell_flag_word_posix("--host", command)),
-            PlanKind::Python { host, .. } => Cow::Owned(shell_word_posix(host.display())),
+            PlanKind::Python { display, .. } => Cow::Owned(shell_word_posix(display)),
             PlanKind::Ts { .. }
             | PlanKind::Crate { .. }
             | PlanKind::System(_)
@@ -220,8 +226,20 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             "--listen takes one host; a system's hosts are started by tear",
         ));
     }
-    let plans = plans_for(&targets, &selection.tests, &opts)?;
+    let (plans, skipped) = plans_for(&targets, &selection.tests, &opts)?;
     if plans.is_empty() {
+        if let Some(first) = skipped.first() {
+            return Err(CliError::new(if selection.tests.is_empty() {
+                format!("{}: {}", first.target, first.reason)
+            } else {
+                format!(
+                    "no tests matched {} (skipped {}: {})",
+                    selection.tests.join(", "),
+                    first.target,
+                    first.reason
+                )
+            }));
+        }
         return Err(CliError::new(format!(
             "no tests matched {}",
             selection.tests.join(", ")
@@ -265,10 +283,11 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     let started = Instant::now();
     if plans.len() == 1 {
         let plan = &plans[0];
-        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_plan(plan, &opts, true, &budget)
         }))
-        .map_err(|p| CliError::new(panic_message(&*p)))?;
+        .map_err(|p| CliError::new(panic_message(&*p)))??;
+        return Ok(with_skipped(out, &skipped));
     }
     let ids: Vec<String> = plans.iter().map(|p| p.id.clone()).collect();
     let jobs = jobs_for(opts.jobs);
@@ -289,7 +308,10 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         items.push((procs, job));
     }
     let outcomes = run_weighted(jobs, items);
-    Ok(combine(&ids, outcomes, started.elapsed().as_millis()))
+    Ok(with_skipped(
+        combine(&ids, outcomes, started.elapsed().as_millis()),
+        &skipped,
+    ))
 }
 
 impl Opts {
@@ -762,9 +784,15 @@ fn select(tests: &[TestInfo], filters: &[String]) -> Vec<TestInfo> {
         .collect()
 }
 
-fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<Vec<Plan>> {
+fn plans_for(
+    targets: &[Target],
+    filters: &[String],
+    opts: &Opts,
+) -> CliResult<(Vec<Plan>, Vec<SkippedTarget>)> {
     let mut plans = Vec::new();
+    let mut skipped = Vec::new();
     let mut resolver = MbtCliResolver::new(&opts.conditions);
+    let mut py_setup: Option<Result<PathBuf, String>> = None;
     for target in targets {
         match target {
             Target::TestFile(file) => {
@@ -802,24 +830,40 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                     }
                 }
             }
-            Target::Python(path) => {
-                let host = Arc::new(PythonHost::load(path)?);
-                let mut single =
-                    SingleTest::process(host.command()).with_no_namespaces(opts.no_namespaces);
+            Target::Python { path, explicit } => {
+                python_host::validate_utf8_path(path)?;
+                let cached = if *explicit {
+                    None
+                } else {
+                    match py_setup.get_or_insert_with(python_host::check_python_setup) {
+                        Ok(py) => Some(py.as_path()),
+                        Err(reason) => {
+                            skipped.push(SkippedTarget {
+                                target: python_host::display_python_path(path),
+                                reason: reason.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                };
+                let host = PythonHost::load(path, cached)?;
+                let mut single = SingleTest::process(host.command.clone())
+                    .with_no_namespaces(opts.no_namespaces);
                 let described = test_targets::describe(single.host_mut())
                     .map_err(|e| host.describe_error(e))?;
                 if described.is_empty() {
                     return Err(CliError::new(format!(
                         "{}: no tests found (call serve_tests(...))",
-                        host.display()
+                        host.display
                     )));
                 }
                 for test in select(&described, filters) {
                     plans.push(Plan {
                         id: test.id.clone(),
-                        target: shell_word(host.display()),
+                        target: shell_word(&host.display),
                         kind: PlanKind::Python {
-                            host: Arc::clone(&host),
+                            command: host.command.clone(),
+                            display: host.display.clone(),
                             test,
                         },
                     });
@@ -852,14 +896,44 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
             }
         }
     }
-    if !filters.is_empty() {
+    if !filters.is_empty() && (!plans.is_empty() || skipped.is_empty()) {
         for f in filters {
             if !plans.iter().any(|p| &p.id == f) {
                 return Err(CliError::new(format!("no test {f:?} found")));
             }
         }
     }
-    Ok(plans)
+    Ok((plans, skipped))
+}
+
+fn with_skipped(out: Outcome, skipped: &[SkippedTarget]) -> Outcome {
+    if skipped.is_empty() {
+        return out;
+    }
+    let Outcome::Result {
+        verdict,
+        mut human,
+        mut json,
+    } = out
+    else {
+        return out;
+    };
+    human.push_str("\n\nskipped Python tests:");
+    for s in skipped {
+        human.push_str(&format!("\n  {}: {}", s.target, s.reason));
+    }
+    if let Some(obj) = json.as_object_mut() {
+        let items: Vec<_> = skipped
+            .iter()
+            .map(|s| json!({ "target": s.target, "reason": s.reason }))
+            .collect();
+        obj.insert("skipped".to_owned(), json!(items));
+    }
+    Outcome::Result {
+        verdict,
+        human,
+        json,
+    }
 }
 
 /// Flags that only make sense with a mode, refused before a listener binds or a host starts:
@@ -934,38 +1008,18 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             run_linked(single, plan, test, opts, &budget)
         }
         PlanKind::Crate { host, bin, test } => {
-            let mut single =
-                SingleTest::process(host.command(bin)).with_no_namespaces(opts.no_namespaces);
-            if opts.host_stderr {
-                single
-                    .host_mut()
-                    .link_mut()
-                    .echo_output(Some(format!("[host {}] ", test.id)));
-            }
-            run_linked(single, plan, test, opts, &budget)
+            run_process_plan(host.command(bin), plan, test, opts, &budget)
         }
-        PlanKind::Python { host, test } => {
-            let mut single =
-                SingleTest::process(host.command()).with_no_namespaces(opts.no_namespaces);
-            if opts.host_stderr {
-                single
-                    .host_mut()
-                    .link_mut()
-                    .echo_output(Some(format!("[host {}] ", test.id)));
-            }
-            run_linked(single, plan, test, opts, &budget)
+        PlanKind::Python { command, test, .. } => {
+            run_process_plan(command.clone(), plan, test, opts, &budget)
         }
-        PlanKind::Host { command, test } => {
-            let mut single = SingleTest::process(test_targets::host_command(command)?)
-                .with_no_namespaces(opts.no_namespaces);
-            if opts.host_stderr {
-                single
-                    .host_mut()
-                    .link_mut()
-                    .echo_output(Some(format!("[host {}] ", test.id)));
-            }
-            run_linked(single, plan, test, opts, &budget)
-        }
+        PlanKind::Host { command, test } => run_process_plan(
+            test_targets::host_command(command)?,
+            plan,
+            test,
+            opts,
+            &budget,
+        ),
         PlanKind::System(sys) => run_system(sys, opts, one, &budget),
         // run_dialed_in binds the listener before it can describe the host, so it holds the warm
         // SingleTest and calls run_linked itself; nothing else builds this kind.
@@ -973,6 +1027,23 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             "internal: a dial-in plan is run by --listen alone",
         )),
     }
+}
+
+fn run_process_plan(
+    cmd: tear_run::HostCommand,
+    plan: &Plan,
+    test: &TestInfo,
+    opts: &Opts,
+    budget: &Budget,
+) -> CliResult<Outcome> {
+    let mut single = SingleTest::process(cmd).with_no_namespaces(opts.no_namespaces);
+    if opts.host_stderr {
+        single
+            .host_mut()
+            .link_mut()
+            .echo_output(Some(format!("[host {}] ", test.id)));
+    }
+    run_linked(single, plan, test, opts, budget)
 }
 
 /// Binds what `--listen` names (a Unix socket path or a loopback TCP address) and says where on
@@ -1073,7 +1144,7 @@ fn run_linked<L: HostLink>(
     let cfg = opts.batch_config(test, bug.clone(), budget)?;
     let posix_target = plan.posix_target();
     let json_target = match &plan.kind {
-        PlanKind::Python { host, .. } => host.display(),
+        PlanKind::Python { display, .. } => display.as_str(),
         _ => &posix_target,
     };
     let report_target = fmt::ReportTarget {
