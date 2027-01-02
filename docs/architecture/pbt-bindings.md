@@ -1,6 +1,6 @@
 # Property-testing bindings over the Rust core
 
-How a language's property-testing library (`@tear/pbt`, then `TearPBT`) becomes a thin binding over `tear-pbt-core`, so every fix to the engine lands once. Users keep the library they have: the public API, the runners (`bun test`, Vitest, Jest; Swift Testing, XCTest), the `PBT_*` settings, the failure files and the report stay the same, and `pbt/spec` conformance stays at 100%.
+How a language's property-testing library (`@tear/pbt`, `TearPBT`, and Python's `tear-pbt`) becomes a thin binding over `tear-pbt-core`, so every fix to the engine lands once. Users keep the library they have: the public API, the runners (`bun test`, Vitest, Jest; Swift Testing, XCTest; `pytest`, `unittest`), the `PBT_*` settings, the failure files and the report stay the same, and `pbt/spec` conformance stays at 100%.
 
 ## 1. What runs where
 
@@ -64,7 +64,7 @@ Every export is prefixed `tear_pbt_` so a native build can't collide with other 
 
 | Export | What it does |
 |---|---|
-| `tear_pbt_abi_version() -> u32` | The ABI's version (1); the TypeScript wrapper refuses a module that speaks another. |
+| `tear_pbt_abi_version() -> u32` | The ABI's version (2); each wrapper refuses a library that speaks another. |
 | `tear_pbt_scratch(bytes) -> ptr` | A reusable 8-aligned scratch area for the next call's input (per thread). |
 | `tear_pbt_out_ptr() -> ptr` | The last call's output (per thread): a header (word count, message length), words, then the message. A thread that has made no call yet reads a zero header (no words, no message), never a dangling pointer. |
 | `tear_pbt_run_new(len) -> handle`, `_run_next(handle) -> tag`, `_run_report(handle, words, len) -> status`, `_run_free(handle)` | The driven property run. |
@@ -86,6 +86,8 @@ The TypeScript wrapper (`pbt/typescript/src/core/`) instantiates the module sync
 The Swift wrapper (`pbt/swift/Sources/TearPBT/Core/`) is the same shape: `Core.swift` is the scratch and output areas and the codec, `CoreRun.swift` the driven run, and `CheckProperty.swift` the driver behind `checkProperty` (synchronous) and `checkPropertyAsync` (awaits the body between `next` and `report` ; the run is a process-wide handle, so it continues
 when the task resumes on another thread). `SplitMix64` keeps its name and API for custom generators but reads the core's words in bulk.
 
+The Python wrapper (`pbt/python/src/tear_pbt/_core/`) follows the same shape: `lib.py` loads the `tear-pbt-ffi` shared library through stdlib `ctypes` and manages the scratch and output buffers, `codec.py` implements the little-endian codec, `prng.py` exposes `PrngStream` (bulk word refills via `tear_pbt_prng_fill`) and rank arithmetic, `token.py` handles `tpbt2_`/`tpbt1_` tokens and `sanitize_test_id`, `run.py` drives `PropertyRun`, and `conformance.py` exposes `ShrinkSession` and `TargetArchive`.
+
 ## 3. Build and packaging
 
 - Target `wasm32-unknown-unknown`, the workspace's `wasm` profile (`opt-level = "z"`, LTO, one codegen unit, `panic = "abort"`, stripped), then `wasm-opt -Oz` (Binaryen, from npm) and a size report: `bun run --cwd pbt/typescript build:wasm`.
@@ -105,6 +107,10 @@ when the task resumes on another thread). `SplitMix64` keeps its name and API fo
     libtool -static -o libtear_pbt_ffi.a tear_pbt.o
     ```
     That also drops the unused `compiler_builtins` objects. It's listed in `docs/plans/unplanned/README.md` with the rest of the Mac pass.
+- **Python (`pbt/python`):**
+  - **C ABI `cdylib` via stdlib `ctypes` (chosen over WebAssembly).** `crates/tear-pbt-ffi` already builds as a `cdylib` exporting the C ABI (version 2) with thread-local scratch/output areas, generation-checked process-wide handle slabs, checked input parsing, and `catch_unwind` panic guards. Loading it with Python's stdlib `ctypes` requires zero third-party runtime dependencies, runs at native speed, and has no CPython C-API version coupling: one shared library per OS/architecture works across Python 3.11+, free-threaded CPython, and PyPy, and packages cleanly into `py3-none-<platform>` wheels. Running `@tear/pbt`'s `tear_pbt.wasm` from Python was evaluated and rejected: Python has no built-in WebAssembly runtime, so it would pull in a third-party native wheel such as `wasmtime` (~15–25 MiB vs ~500 KiB for `libtear_pbt_ffi`), adding startup compilation cost and slower boundary calls without avoiding platform-specific wheels.
+  - **Minimum Python version (`>=3.11`).** `pbt/python/pyproject.toml` sets `requires-python = ">=3.11"`. Python 3.9 is EOL and 3.10 approaches EOL; 3.11+ is widely deployed (Debian 12, Ubuntu 24.04, macOS/pyenv/uv through 3.14) and provides modern stdlib typing and `IntEnum` features while avoiding 3.12-only syntax (such as PEP 695 type-parameter clauses) so a single codebase runs across 3.11–3.14.
+  - **Build and discovery:** `pbt/python/scripts/build_core.py` (stdlib Python only) pins Rust `1.98.1`, remaps sysroot/`CARGO_HOME`/checkout paths, builds `cargo rustc -p tear-pbt-ffi --profile ffi --crate-type cdylib` in `target/pbt-python-ffi`, and writes `libtear_pbt_ffi.{dylib,so,dll}` into `pbt/python/src/tear_pbt/_core/`. `--check` rebuilds and fails if the library is missing or differs. At runtime `_core/lib.py` checks `TEAR_PBT_CORE_LIB`, then the packaged sibling library under `tear_pbt/_core/`, then a checkout's `target/` directory, and refuses any library whose `tear_pbt_abi_version()` does not match.
 
 ## 4. What leaves `pbt/typescript`
 
