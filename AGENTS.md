@@ -47,11 +47,11 @@ Read these first, in order:
 - `crates/tear-host/`: the Rust host helper: the `Host` and `Test` traits, `World`, `Hosts`, `serve_tests`, `Choice`, `Failure` and `expect_eq!`, `g`/the `GenDesc` builder, and `parallel_round`.
 - `crates/tear-det/`: Ring 0–2 natively deterministic execution: the shared clock and seed page, sandbox and network policy, embedded native shims, and the `tear det env|exec` launcher.
 - `crates/tear-cli/`: the `tear` command (`test`, `export`, `pin`, `view`, `det`, `pbt`, `doctor`, `init`); human-readable output by default, `--json` for scripts. `tear test` is the runner for tests; property-based testing stays a library in each language's own runner.
-- `pbt/spec/`: the property-testing spec, schemas, conformance fixtures, Python reference and `verify.ts`: the contract all three libraries are held to.
-- `pbt/typescript/`, `crates/tear-pbt*/` and `pbt/swift/`: the three property-testing libraries, held to `pbt/spec`. `tear-pbt-core` is the engine with no I/O (one Phase 1–5 loop; a run asks its `RunEnv`, or its caller drives it as a `PropertyRun`) and `tear-pbt` is the one crate a Rust user adds: the core plus `#[tear_pbt::test]`, saved failures and `PBT_*` settings under `cargo test`. `@anomaly/tear/pbt` is a TypeScript binding over the same core: `tear-pbt-ffi` compiled to `pbt/typescript/src/core/tear_pbt.wasm` (see `docs/architecture/pbt-bindings.md`). `TearPBT` (Swift) is a binding over the same core: `tear-pbt-ffi` linked as a static library from `pbt/swift/Artifacts`. The test engine's host helpers (TypeScript, Swift, Kotlin and Rust) live apart from `pbt/`.
+- `pbt/spec/`: the property-testing spec, schemas, conformance fixtures, Python reference and `verify.ts`: the contract all four libraries are held to.
+- `pbt/typescript/`, `crates/tear-pbt*/`, `pbt/swift/` and `pbt/python/`: the four property-testing libraries, held to `pbt/spec`. `tear-pbt-core` is the engine with no I/O (one Phase 1–5 loop; a run asks its `RunEnv`, or its caller drives it as a `PropertyRun`) and `tear-pbt` is the one crate a Rust user adds: the core plus `#[tear_pbt::test]`, saved failures and `PBT_*` settings under `cargo test`. `@anomaly/tear/pbt` is a TypeScript binding over the same core: `tear-pbt-ffi` compiled to `pbt/typescript/src/core/tear_pbt.wasm` (see `docs/architecture/pbt-bindings.md`). `TearPBT` (Swift) is a binding over the same core: `tear-pbt-ffi` linked as a static library from `pbt/swift/Artifacts`. `tear-pbt` (Python, `pbt/python/`) is a binding over the same core: `tear-pbt-ffi` built as a shared library (`pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.*`) and loaded via `ctypes`. The test engine's host helpers (TypeScript, Swift, Kotlin and Rust) live apart from `pbt/`.
 - `mbt/typescript/` (`@tear/mbt`): the TypeScript declaration `test`, the process-host `driver`, `reply.*` builders for fake services, the `*.tear.tsx` AST splitter, and `cli.ts`, which `tear test` runs for `describe`, `host`, `driver` and `system-host`.
 - `crates/tear-host/`, `hosts/typescript/`, `hosts/browser/`, `hosts/cloudflare/`, `hosts/swift/`, `hosts/kotlin/`: host-protocol helpers and platform adapters for Rust, TypeScript, the browser, Cloudflare, Swift and Kotlin (`hosts/kotlin`: `tear-host`, a pure JVM library, and `tear-host-android`, the Compose/instrumentation adapter built only when an Android SDK is present) ([the host protocol](web/book/src/content/docs/reference/host-protocol.mdx)). They're part of the test engine, not property testing.
-- `examples/`: standalone reference hosts and tests (`counter`, `git-index`, `stream-race`, `ledger`, `llm-chat`, `retry-backoff`, `fiber-race`, `rare-path-ts`, `query-cache-ts`, `replica-push-ts`, `db-gates-ts` (needs MySQL), `mysql-host-ts` (needs an unmodified mysqld via TEAR_MYSQLD), the systems `two-host-race`, `two-host-race-effect`, `browser-chat`, `node-http-race`, `ws-race`, `seat-booking`, `shell-runner`, and the component `component-app`), excluded from the root Cargo workspace and found by `tear test`. Keep new examples standalone; don't add them to the root `Cargo.toml`.
+- `examples/`: standalone reference hosts and tests (`counter`, `git-index`, `stream-race`, `ledger`, `llm-chat`, `retry-backoff`, `fiber-race`, `pbt-python`, `rare-path-ts`, `query-cache-ts`, `replica-push-ts`, `db-gates-ts` (needs MySQL), `mysql-host-ts` (needs an unmodified mysqld via TEAR_MYSQLD), the systems `two-host-race`, `two-host-race-effect`, `browser-chat`, `node-http-race`, `ws-race`, `seat-booking`, `shell-runner`, and the component `component-app`), excluded from the root Cargo workspace and found by `tear test`. Keep new examples standalone; don't add them to the root `Cargo.toml`.
 - `web/book/`: the book, the only user documentation, with `web/book/scripts/check-docs.sh` checking its code and commands.
 - `docs/`: internal docs only. `docs/architecture/` has the internal overview; `docs/plans/` has active plans, `STATUS.md`, `done/`, `unplanned/` and `reviews/`.
 
@@ -71,13 +71,19 @@ bun run --cwd pbt/typescript build:wasm --check
 # The static libraries TearPBT links match their sources (rebuild with: bun pbt/swift/scripts/build-core.ts; needs the
 # 1.98.1 toolchain's Linux and Apple targets, cbindgen 0.29.4 and llvm-objcopy, see the script)
 bun pbt/swift/scripts/build-core.ts --check
+# The shared library tear-pbt (Python) loads matches its sources (rebuild with: python3 pbt/python/scripts/build_core.py)
+python3 pbt/python/scripts/build_core.py --check
 
 # 2. Cross-language property-testing conformance (Python, TypeScript, Rust, Swift), using this checkout's CLI
 cargo run -q -p tear-cli -- pbt verify
 
-# 3. TypeScript and Swift test suites
+# 3. TypeScript, Swift and Python test suites
 bun run typecheck:pbt-ts && bun run test:pbt-ts && bun run test:vitest && bun run test:jest
 swift test -j 2 --package-path pbt/swift
+pytest -c pbt/python/pyproject.toml pbt/python/tests
+PYTHONPATH=pbt/python/src python3 -m unittest discover -s pbt/python/tests -p "test_unittest.py"
+pytest examples/pbt-python/test_rle.py
+python3 -m unittest discover -s examples/pbt-python -p "test_rle_unittest.py"
 
 # 4. Every standalone example and the book's checked code and commands
 #    (examples/ledger drives the Rust, TypeScript, Swift and Kotlin hosts; set TEAR_SKIP_SWIFT_HOST=1

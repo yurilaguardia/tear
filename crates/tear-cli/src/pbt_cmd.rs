@@ -13,7 +13,7 @@ SUBCOMMANDS:
   verify    Run pbt/spec/verify.ts across the Python, TypeScript, Rust, and Swift runners
 
 OPTIONS:
-  --runner <ID>      Check only one runner (python-reference, typescript, rust, swift); without it,
+  --runner <ID>      Check only one runner (python-reference, typescript, rust, swift, python); without it,
                      a missing runner or skipped family fails the run
   --family <FAMILY>  Filter to one fixture family (prng, generators, tokens, targeting, shrinking, loop)
   --spec-dir <DIR>   Explicit path to pbt/spec (defaults to auto-discovered repo root)
