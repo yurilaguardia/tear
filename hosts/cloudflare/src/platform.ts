@@ -126,6 +126,7 @@ export interface EffectDurableObject<ROut = any, E = unknown, Env = any> {
   readonly alarm?: (info: AlarmInfo) => Effect.Effect<void, unknown, ROut>;
   readonly webSocketMessage?: (ws: HibernatableWebSocket, message: string | ArrayBuffer) => Effect.Effect<void, unknown, ROut>;
   readonly webSocketClose?: (ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean) => Effect.Effect<void, unknown, ROut>;
+  /** Never called: workerd calls it only for a client's malformed or oversized frame, and tear has neither malformed frames nor a size limit. */
   readonly webSocketError?: (ws: HibernatableWebSocket, error: unknown) => Effect.Effect<void, unknown, ROut>;
 }
 
@@ -243,7 +244,6 @@ interface PlainObject {
   alarm?: (info: AlarmInfo) => unknown;
   webSocketMessage?: (ws: HibernatableWebSocket, msg: string | ArrayBuffer) => unknown;
   webSocketClose?: (ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean) => unknown;
-  webSocketError?: (ws: HibernatableWebSocket, error: unknown) => unknown;
   [method: string]: unknown;
 }
 
@@ -319,8 +319,10 @@ interface DoNode extends SocketOwner {
   readonly scheduler: StepScheduler;
   /** URL of inbound ws-open connections before they are accepted. */
   readonly pendingWsUrls: Map<string, string>;
-  /** In-flight secondary handler calls (e.g. webSocketError) that must settle before quiet (#4). */
-  readonly pendingCalls: Set<Promise<unknown>>;
+  /** What keeps the instance from hibernating: handlers that aren't done, and `ctx.waitUntil` work. */
+  readonly working: Set<Promise<unknown>>;
+  /** Hibernatable connections the app closed after the peer: that close may still be on its way. */
+  readonly answered: Set<string>;
   /** Times the object was instantiated (for tests and messages). */
   starts: number;
 }
@@ -331,6 +333,7 @@ interface Trial {
   readonly runtime: RuntimeAdapter;
   /** Optional Ring-1 `TEAR_SHM` per-node RNG slot manager. */
   readonly shm: ShmSlots | null;
+  globalsToken?: symbol;
   /** Each node's current wire, for a runtime other than `effect()` (`routeToWires`). */
   readonly wires: Map<string, Wire>;
   extraEnv: Record<string, unknown>;
@@ -479,6 +482,7 @@ let trials = 0;
 /** The `cloudflare()` platform adapter. */
 export class CloudflarePlatform implements PlatformAdapter {
   private trial: Trial | null = null;
+  private opening = false;
   private config: WranglerConfig | null = null;
   private configFailure: { readonly error: unknown } | null = null;
   readonly workerNode: string;
@@ -560,12 +564,21 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   async open(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
+    if (this.opening) throw new SystemFailure("defect", "cloudflare() open() is already in progress");
+    this.opening = true;
     try {
+      if (this.trial !== null) {
+        // Closing uninstalls the runtime: a warm re-open installs it again for this trial.
+        await this.close();
+        runtime.install(req.seed, clock);
+      }
       await this.openTrial(req, runtime, clock);
     } catch (err) {
       if (this.trial !== null) await this.close();
       else (runtime as { uninstall?: () => void }).uninstall?.();
       throw err;
+    } finally {
+      this.opening = false;
     }
   }
 
@@ -648,8 +661,14 @@ export class CloudflarePlatform implements PlatformAdapter {
       acts: 0,
       qConn: 0,
     };
+    try {
+      t.globalsToken = installPlatformGlobals(() => t.clock.nowNs(), socketDefaults);
+    } catch (err) {
+      shm?.close();
+      throw err;
+    }
+    // Only once they're installed: close() uninstalls them, which would undo another open trial's instead.
     this.trial = t;
-    installPlatformGlobals(() => t.clock.nowNs(), socketDefaults);
     t.worker = this.newWire(t, this.workerNode);
     if (runtime instanceof EffectRuntimeAdapter) runtime.attach(this.workerNode);
     // T73 & #13: Enter the worker node context BEFORE evaluating opts.env(ctx) so Date/Math.random/crypto
@@ -666,7 +685,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const { binding } of cfg.r2Buckets) {
       const value = Object.hasOwn(t.extraEnv, binding) ? t.extraEnv[binding] : undefined;
       if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-        throw new SystemFailure("defect", `r2_buckets binding ${binding} is missing: tear doesn't emulate R2, so supply a stand-in for it through the env option`);
+        throw new SystemFailure("defect", `r2_buckets binding ${binding} ${value === undefined ? "is missing" : "must be an object"}: tear doesn't emulate R2, so supply a stand-in for it through the env option`);
       }
     }
     const mod = await this.isolate(t, "worker");
@@ -961,16 +980,46 @@ export class CloudflarePlatform implements PlatformAdapter {
     return alarm === null || now < alarm ? now : alarm;
   }
 
-  evict(node: string): void {
+  /**
+   * Drops the node's memory. An object that could have hibernated keeps its hibernatable WebSockets.
+   * workerd never hibernates a busy one, whose clients may wait for work that is lost: all end with 1006.
+   */
+  evict(node: string): readonly string[] {
     const t = this.live();
     if (node === this.workerNode) {
       this.dropLive(t, t.workerSockets);
       t.socketEnded = false;
       t.worker.close(true);
       t.worker = this.newWire(t, node);
-      return;
+      return [];
     }
-    this.reset(t, this.doNode(t, node), null);
+    const d = this.doNode(t, node);
+    const busy = this.isBusy(t, d);
+    this.reset(t, d, null, busy);
+    return busy ? [] : [...d.sockets.keys(), ...d.answered];
+  }
+
+  /**
+   * Whether workerd would keep the object in memory: it has work that isn't done, a timer (however
+   * long), a request in or out, a closed gate, or a WebSocket that can't hibernate. An alarm isn't
+   * work, nor is a promise only the app's own code waits for.
+   */
+  private isBusy(t: Trial, d: DoNode): boolean {
+    return (
+      d.working.size > 0 ||
+      !gateOpen(d.gate) ||
+      d.wire.working ||
+      [...d.sockets.values()].some((s) => s.live === true) ||
+      t.runtime.quiet(d.name).nextTimerNs !== null
+    );
+  }
+
+  /** Counts `p` as the work of the object's instance `gen` until it settles; one reset meanwhile has none. */
+  private work(d: DoNode, gen: number, p: Promise<unknown>): void {
+    if (gen !== d.generation) return void p.catch(() => {});
+    d.working.add(p);
+    const done = () => d.working.delete(p);
+    void p.then(done, done);
   }
 
   /**
@@ -1015,12 +1064,14 @@ export class CloudflarePlatform implements PlatformAdapter {
    * are reset with the reason (their callers' error), output the gate held is dropped
    * with its unconfirmed writes, a fired alarm whose handler didn't finish fires again, and the
    * instance and its built context go; its Scope is dropped, not closed, so no finalizer runs. Its
-   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay (an abort closes them).
+   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay, unless it was
+   * aborted or `busy`.
    */
-  private reset(t: Trial, d: DoNode, aborted: string | null): void {
+  private reset(t: Trial, d: DoNode, aborted: string | null, busy = false): void {
     const reason = aborted ?? "evicted";
     d.generation += 1;
     d.failed = null;
+    d.losing = null;
     d.alarmFired = false;
     if (d.writes.issued > d.writes.confirmed) d.lost.push([d.writes.confirmed + 1, d.writes.issued]);
     d.writes.confirmed = d.writes.issued;
@@ -1077,10 +1128,11 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.store.retryAlarm();
     d.instance = null;
     d.wrappers = new Map();
-    // An abort disconnects the object's WebSockets, as workerd does; an eviction only the ones whose
-    // peer still waits for an answer to its close.
+    d.working.clear();
+    // An abort disconnects the object's WebSockets, as workerd does, and so does evicting a busy
+    // one; else only the ones whose peer still waits for an answer to its close.
     for (const s of d.sockets.values()) {
-      if (aborted === null && s.unanswered !== true) continue;
+      if (aborted === null && !busy && s.unanswered !== true) continue;
       d.wire.markClosed(s.conn);
       t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
       d.sockets.delete(s.conn);
@@ -1140,7 +1192,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const k of t.kv.values()) k.close();
     for (const db of t.d1.values()) db.close();
     t.shm?.close();
-    uninstallPlatformGlobals();
+    uninstallPlatformGlobals(t.globalsToken);
     (t.runtime as { uninstall?: () => void }).uninstall?.();
     forgetAppModules(t.loadedBefore);
   }
@@ -1556,7 +1608,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       sockets: new Map(store.sockets().map((r) => [r.conn, { conn: r.conn, peer: r.peer, tags: r.tags, url: r.url, protocol: r.protocol }])),
       wrappers: new Map(),
       pendingWsUrls: new Map(),
-      pendingCalls: new Set(),
+      working: new Set(),
+      answered: new Set(),
       starts: 0,
     };
     d.kick = () => this.kick(t, d);
@@ -1622,7 +1675,7 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   private doQuiet(d: DoNode): boolean {
-    return !d.wire.busy && d.ops.length === 0 && d.io.length === 0 && d.pendingCalls.size === 0 && (d.inbox.length === 0 || !gateOpen(d.gate));
+    return !d.wire.busy && d.ops.length === 0 && d.io.length === 0 && (d.inbox.length === 0 || !gateOpen(d.gate));
   }
 
   /** Instantiates the object if it has no instance (first event, or after eviction). */
@@ -1630,8 +1683,9 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (d.instance !== null) return;
     const env = t.isolateEnvs.get(d.className) ?? this.makeEnv(t);
     t.isolateEnvs.set(d.className, env);
+    const gen = d.generation;
     const state = makeState(d, d.id, {
-      waitUntil: (p) => void p.catch(() => {}),
+      waitUntil: (p) => this.work(d, gen, p),
       abort: (reason) => {
         // Inside the object's own run: reset now (callers see the reason), purge its fibers after the run.
         this.reset(t, d, reason);
@@ -1730,7 +1784,9 @@ export class CloudflarePlatform implements PlatformAdapter {
         live.closing = true;
         this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason });
         // The peer closed it first, so this answer ends it.
-        if (live.unanswered === true) d.sockets.delete(s.conn);
+        if (live.unanswered !== true) return;
+        d.sockets.delete(s.conn);
+        d.answered.add(s.conn);
       },
       attachment: {
         get: () => {
@@ -1973,10 +2029,6 @@ export class CloudflarePlatform implements PlatformAdapter {
         this.resetFailed(t, d, d.failed.err);
         continue;
       }
-      if (d !== null && d.pendingCalls.size > 0) {
-        await Promise.allSettled([...d.pendingCalls]);
-        continue;
-      }
       if (d !== null) {
         // The gate, not this order, keeps queued events out while a storage operation is in flight.
         if (gateOpen(d.gate) && d.inbox.length > 0) {
@@ -2101,11 +2153,12 @@ export class CloudflarePlatform implements PlatformAdapter {
               ? inst.wiring.webSocketClose?.(ws.app, ev.code, ev.reason, ev.wasClean)
               : inst.object.webSocketClose?.(ws.app, ev.code, ev.reason, ev.wasClean),
         after,
-        ev.kind === "ws-message" ? ws : undefined,
       );
       // workerd stops listing it after the handler's first turn, even if the handler goes on.
       if (s.unanswered === true) s.unlisted = true;
       d.losing = null;
+      // Nor does the app's close() of a lost one count after that turn.
+      if (ev.kind === "ws-close" && ev.code === 1006) ws.lost();
       return;
     }
     await this.wake(t, d);
@@ -2168,6 +2221,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, (inst.wiring.alarm?.(info) ?? Effect.void).pipe(Effect.provideContext(inst.context)), now)
         : t.runtime.run(d.name, () => inst.object.alarm?.(info) as void | Promise<void>, now),
     );
+    if (!ran.done) this.work(d, gen, ran.result);
     follow(
       ran,
       () => {
@@ -2181,40 +2235,25 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /**
-   * Runs one of the object's other handlers (WebSocket events); a throw is recorded, not fatal.
+   * Runs one of the object's other handlers (WebSocket events). A throw is recorded, and nothing else
+   * comes of it, as on workerd: the socket stays open and `webSocketError` isn't called.
    * `after` runs once the handler is done, whether it returned or threw.
    */
-  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void, wsForError?: SocketEnd): Promise<void> {
+  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void): Promise<void> {
     const inst = d.instance!;
+    const gen = d.generation;
     const now = t.clock.nowNs();
     const ran = await this.invoke<unknown>(() =>
       inst.kind === "effect"
         ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, ((run(inst) as Effect.Effect<unknown, unknown, unknown> | undefined) ?? Effect.void).pipe(Effect.provideContext(inst.context)), now)
         : t.runtime.run(d.name, () => run(inst) as Promise<unknown>, now),
     );
+    if (!ran.done) this.work(d, gen, ran.result);
     follow(
       ran,
       () => after?.(),
       (err) => {
         t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
-        if (wsForError !== undefined && d.instance !== null) {
-          const cur = d.instance;
-          const hasErr = cur.kind === "effect" ? cur.wiring.webSocketError !== undefined : typeof cur.object.webSocketError === "function";
-          if (hasErr) {
-            const p = this.call(t, d, "webSocketError", (i) =>
-              i.kind === "effect" ? i.wiring.webSocketError?.(wsForError.app, err) : i.object.webSocketError?.(wsForError.app, err),
-            );
-            d.pendingCalls.add(p);
-            void p.finally(() => d.pendingCalls.delete(p));
-          } else if (wsForError.conn !== null) {
-            const s = d.sockets.get(wsForError.conn);
-            if (s !== undefined && s.closing !== true && s.unanswered !== true) {
-              s.closing = true;
-              wsForError.readyState = 2;
-              this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1011, reason: "Internal Error" });
-            }
-          }
-        }
         after?.();
       },
     );

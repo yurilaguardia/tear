@@ -40,6 +40,9 @@ pub(crate) struct Conn {
     /// start), and the connection is closed once both have. Until then the other end waits for
     /// the close, and a cut still owes it a reset.
     pub ws_closed: Vec<String>,
+    /// Ended by [`Fabric::cut`]: what either end sends on it from then on reaches nobody, even
+    /// before that end has had its reset.
+    pub cut: bool,
 }
 
 /// How far a fake service's reply on one connection has been framed.
@@ -886,6 +889,7 @@ impl<'c> Fabric<'c> {
                     generation,
                     gone: Vec::new(),
                     ws_closed: Vec::new(),
+                    cut: false,
                 },
             );
             generation
@@ -928,9 +932,10 @@ impl<'c> Fabric<'c> {
                     format!("connection {:?} doesn't reach {}", m.conn, m.to),
                 ));
             }
-            // Sent on a connection its sender doesn't know, whose name was opened again since, or
-            // with an end gone: like bytes into a dead socket, it reaches nobody.
+            // Sent on a connection its sender doesn't know, whose name was opened again since, that
+            // was cut, or with an end gone: like bytes into a dead socket, it reaches nobody.
             let stale = knows.is_none()
+                || c.cut
                 || self.latest(&c.client, &m.conn) != Some(generation)
                 || c.gone.contains(&m.from)
                 || c.gone.contains(&m.to);
@@ -1176,6 +1181,7 @@ impl<'c> Fabric<'c> {
     /// Resets every open connection between `a` and `b` (`b`: `None` for every peer of
     /// `a`): queued messages on them are dropped and each end still there that had the
     /// connection gets a `reset` (an end its opening never reached knows nothing to reset).
+    /// What an end sends before it has had its reset reaches nobody (`Conn::cut`).
     /// With `a_gone`, `a` itself gets nothing (it was evicted or restarted), keeps no timer,
     /// what it still had queued is dropped, and nothing sent later on its connections reaches
     /// anyone (`Conn::gone`), even once a fresh `a` reuses their names. A fake service's end
@@ -1183,6 +1189,23 @@ impl<'c> Fabric<'c> {
     /// Nor does the end of a half-closed WebSocket a close already reached: only the end still
     /// waiting for one is reset.
     pub fn cut(&mut self, a: &str, b: Option<&str>, a_gone: bool) {
+        self.cut_except(a, b, a_gone, &[]);
+    }
+
+    /// Evicts `node`: [`Self::cut`] with it gone, except that the connections it knows by a name
+    /// in `kept` stay as they are, with what is queued on them either way.
+    pub fn evict(&mut self, node: &str, kept: &[String]) {
+        let kept: Vec<u64> = self
+            .known
+            .iter()
+            .filter(|((n, _, name), _)| n == node && kept.contains(name))
+            .map(|(_, generation)| *generation)
+            .collect();
+        self.cut_except(node, None, true, &kept);
+    }
+
+    /// [`Self::cut`], leaving the connections of the generations in `kept` alone.
+    fn cut_except(&mut self, a: &str, b: Option<&str>, a_gone: bool, kept: &[u64]) {
         let between = |c: &Conn| {
             let ends = [c.client.as_str(), c.server.as_str()];
             ends.contains(&a) && b.is_none_or(|b| ends.contains(&b))
@@ -1190,12 +1213,13 @@ impl<'c> Fabric<'c> {
         let open: Vec<u64> = self
             .conns
             .iter()
-            .filter(|(_, c)| c.open && between(c))
+            .filter(|(g, c)| c.open && between(c) && !kept.contains(g))
             .map(|(g, _)| *g)
             .collect();
         for generation in open {
             let c = self.conns.get_mut(&generation).expect("listed");
             c.open = false;
+            c.cut = true;
             let c = c.clone();
             if let Some(id) = c.service_conn {
                 self.framing.remove(&id);
@@ -1232,15 +1256,20 @@ impl<'c> Fabric<'c> {
         }
         if a_gone {
             for c in self.conns.values_mut() {
-                if (c.client == a || c.server == a) && !c.gone.iter().any(|g| g == a) {
+                if (c.client == a || c.server == a)
+                    && !kept.contains(&c.generation)
+                    && !c.gone.iter().any(|g| g == a)
+                {
                     c.gone.push(a.to_owned());
                 }
             }
-            self.known.retain(|(node, _, _), _| node != a);
+            self.known
+                .retain(|(node, _, _), g| node != a || kept.contains(g));
             // Nothing reaches `a`, and of what it sent only the resets standing for its end stay.
             self.drop_queued("dropped", |q| {
-                q.msg.to != a
-                    && (q.msg.from != a || matches!(q.msg.kind, MessageKind::Reset { .. }))
+                kept.contains(&q.generation)
+                    || q.msg.to != a
+                        && (q.msg.from != a || matches!(q.msg.kind, MessageKind::Reset { .. }))
             });
             self.timer_seq.remove(a);
             self.next_timer.remove(a);
@@ -2484,6 +2513,45 @@ mod reused_conn_r2_tests {
         assert!(open(&f, "tui/0"));
         send(&mut f, "server", vec![head("tui/0")]);
         assert_eq!(drain(&mut f), [d("tui", "tui/0", "response")]);
+    }
+
+    /// What a client sends on a cut connection reaches nobody, even while a hold keeps the cut's
+    /// reset from it. Held but not cut, it arrives.
+    #[test]
+    fn a_message_sent_on_a_cut_connection_reaches_nobody() {
+        let cfg = cfg();
+        // What arrives once the link from the server is held, the connection cut, and "hi" sent;
+        // then what the release lets through.
+        let run = |hold: bool, cut: bool| {
+            let mut f = Fabric::new(&cfg);
+            let (conn, to) = ("tui/0", "server");
+            let open = json!({"conn": conn, "to": to, "kind": "ws-open", "url": "ws://server/"});
+            let accept = json!({"conn": conn, "kind": "ws-accept"});
+            let hi = json!({"conn": conn, "kind": "ws-message", "body": {"text": "hi"}});
+            send(&mut f, "tui", vec![msg(open)]);
+            drain(&mut f);
+            send(&mut f, "server", vec![msg(accept)]);
+            drain(&mut f);
+            if hold {
+                f.hold("server", "tui");
+            }
+            if cut {
+                f.cut("tui", Some("server"), false);
+            }
+            let mut arrived = drain(&mut f);
+            send(&mut f, "tui", vec![msg(hi)]);
+            arrived.extend(drain(&mut f));
+            f.release("server", "tui");
+            (arrived, drain(&mut f))
+        };
+        let server = |kind| d("server", "tui/0", kind);
+        let tui = |kind| d("tui", "tui/0", kind);
+        assert_eq!(run(true, true), (vec![server("reset")], vec![tui("reset")]));
+        assert_eq!(
+            run(false, true),
+            (vec![tui("reset"), server("reset")], vec![])
+        );
+        assert_eq!(run(true, false), (vec![server("ws-message")], vec![]));
     }
 
     /// S3-11: the last chunk's CRLF in a later part than its size line still ends the stream.

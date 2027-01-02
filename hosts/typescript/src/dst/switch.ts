@@ -365,6 +365,8 @@ interface ConnRecord {
   readonly generation: number;
   readonly gone: Set<string>;
   readonly wsClosed: Set<string>;
+  /** Ended by `cut()`: what either end sends on it from then on reaches nobody. */
+  cut: boolean;
 }
 
 interface QueuedMessage {
@@ -1375,6 +1377,7 @@ export class ReplaySwitch {
         generation,
         gone: new Set(),
         wsClosed: new Set(),
+        cut: false,
       });
     } else {
       const knows = this.sentOn(m.from, m.conn, m.to, m.kind);
@@ -1397,6 +1400,7 @@ export class ReplaySwitch {
       }
       const stale =
         knows === undefined ||
+        c.cut ||
         this.latest(c.client, m.conn) !== gen ||
         c.gone.has(msg.from) ||
         c.gone.has(msg.to);
@@ -1459,6 +1463,16 @@ export class ReplaySwitch {
 
   /** Cuts open connections between `a` and `b` (or all connections of `a` when `b` is omitted). */
   cut(a: string, b?: string, aGone = false): void {
+    this.cutExcept(a, b, aGone, new Set());
+  }
+
+  /** Evicts `node`: its connections are cut, except those it knows by a name in `kept`. */
+  evict(node: string, kept: readonly string[]): void {
+    const gens = [...this.known].filter(([k]) => k.startsWith(`${node}\0`) && kept.includes(k.split("\0")[2]!)).map(([, gen]) => gen);
+    this.cutExcept(node, undefined, true, new Set(gens));
+  }
+
+  private cutExcept(a: string, b: string | undefined, aGone: boolean, kept: ReadonlySet<number>): void {
     const between = (c: ConnRecord): boolean => {
       const hasA = c.client === a || c.server === a;
       if (!hasA) return false;
@@ -1467,11 +1481,12 @@ export class ReplaySwitch {
     };
     const openGens: number[] = [];
     for (const [gen, c] of this.conns.entries()) {
-      if (c.open && between(c)) openGens.push(gen);
+      if (c.open && between(c) && !kept.has(gen)) openGens.push(gen);
     }
     for (const gen of openGens) {
       const c = this.conns.get(gen)!;
       c.open = false;
+      c.cut = true;
       if (c.serviceConn !== null) {
         for (const req of this.openServiceReqs) {
           if (req.serviceConn === c.serviceConn) {
@@ -1501,14 +1516,14 @@ export class ReplaySwitch {
       }
     }
     if (aGone) {
-      for (const c of this.conns.values()) {
-        if (c.client === a || c.server === a) c.gone.add(a);
+      for (const [gen, c] of this.conns) {
+        if ((c.client === a || c.server === a) && !kept.has(gen)) c.gone.add(a);
       }
-      for (const k of [...this.known.keys()]) {
-        if (k.startsWith(`${a}\0`)) this.known.delete(k);
+      for (const [k, gen] of [...this.known]) {
+        if (k.startsWith(`${a}\0`) && !kept.has(gen)) this.known.delete(k);
       }
       this.dropQueued(
-        (q) => q.msg.to !== a && (q.msg.from !== a || q.msg.kind === "reset"),
+        (q) => kept.has(q.generation) || (q.msg.to !== a && (q.msg.from !== a || q.msg.kind === "reset")),
       );
       this.timerSeq.delete(a);
       this.nextTimerMap.delete(a);

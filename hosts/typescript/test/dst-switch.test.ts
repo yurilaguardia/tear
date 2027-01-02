@@ -28,6 +28,37 @@ function replyWith(out: Message[]): SystemReply {
   };
 }
 
+test("a message sent on a cut connection reaches nobody, even while a hold keeps the reset from its sender", () => {
+  const sw = new ReplaySwitch({
+    epochNs: 0n,
+    horizonNs: 1_000_000_000n,
+    hosts: [
+      { name: "c", nodes: ["c"] },
+      { name: "s", nodes: ["s"] },
+    ],
+    services: [],
+    links: { c: ["s"] },
+  });
+  /** Sends `m`, if any, and returns what arrives. */
+  const run = (m?: Message) => {
+    if (m !== undefined) sw.absorb(m.from, m.from, replyWith([m]));
+    const got: string[] = [];
+    for (let item = sw.ready()[0]; item !== undefined; item = sw.ready()[0]) {
+      const { node, msg } = sw.take(item);
+      got.push(`${node} ${msg?.kind}`);
+    }
+    return got;
+  };
+  run({ conn: "c/0", from: "c", to: "s", kind: "ws-open", url: "http://s.tear.test/", protocols: [] });
+  run({ conn: "c/0", from: "s", to: "c", kind: "ws-accept", protocol: null });
+  sw.hold("s", "c");
+  sw.cut("c", "s");
+  expect(run()).toEqual(["s reset"]);
+  expect(run({ conn: "c/0", from: "c", to: "s", kind: "ws-message", body: { text: "hi" } })).toEqual([]);
+  sw.release("s", "c");
+  expect(run()).toEqual(["c reset"]);
+});
+
 describe("ReplaySwitch service headers", () => {
   test("openCalls normalizes request headers and decodes JSON bodies when Content-Type has mixed case", () => {
     const sw = makeSwitch();
@@ -207,5 +238,39 @@ describe("ReplaySwitch service headers", () => {
       {},
       { "transfer-encoding": "chunked", "content-length": "99", "content-type": "application/json" },
     ]);
+  });
+});
+
+describe("ReplaySwitch evict", () => {
+  test("keeps the connections the host names, with what is in flight on them, and resets the others", () => {
+    const sw = new ReplaySwitch({
+      epochNs: 0n,
+      horizonNs: 1_000_000_000n,
+      hosts: [
+        { name: "c", nodes: ["c"] },
+        { name: "s", nodes: ["s"] },
+      ],
+      services: [],
+      links: { c: ["s"] },
+    });
+    const both = (from: string, m: object) => sw.absorb(from, from, replyWith(["c/0", "c/1"].map((conn) => ({ conn, from, to: from === "c" ? "s" : "c", ...m }) as Message)));
+    const deliver = () => {
+      const got: string[] = [];
+      for (let item = sw.ready()[0]; item !== undefined; item = sw.ready()[0]) {
+        const { msg } = sw.take(item) as { msg: Message };
+        got.push(`${msg.to} ${msg.conn} ${msg.kind}`);
+      }
+      return got;
+    };
+    both("c", { kind: "ws-open", url: "http://s.tear.test/", protocols: [] });
+    deliver();
+    both("s", { kind: "ws-accept", protocol: null });
+    deliver();
+    both("c", { kind: "ws-message", body: { text: "up" } });
+    both("s", { kind: "ws-message", body: { text: "down" } });
+    sw.evict("s", ["c/0"]);
+    expect(deliver()).toEqual(["s c/0 ws-message", "c c/0 ws-message", "c c/1 reset"]);
+    both("s", { kind: "ws-message", body: { text: "later" } });
+    expect(deliver()).toEqual(["c c/0 ws-message"]);
   });
 });
