@@ -153,7 +153,7 @@ fn is_missing_tear_host(err: &str) -> bool {
         || !first_line.ends_with(" before replying")
         || first_line.contains("exit status: 0")
         || first_line.contains("exit code: 0")
-        || !output.contains("Traceback (most recent call last):")
+        || output.matches("Traceback (most recent call last):").count() != 1
     {
         return false;
     }

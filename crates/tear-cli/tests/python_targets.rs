@@ -1827,3 +1827,67 @@ serve_tests([T()])
         said(&out_chained)
     );
 }
+
+#[test]
+fn recheck2_multiple_tracebacks_at_exit_are_errors_not_skips() {
+    let (bin, tmp) = (tear_bin(), tempfile::tempdir().unwrap());
+    let no_pkg = tmp.path().join("no-pkg");
+    create_venv(&no_pkg, false);
+    let env = [("VIRTUAL_ENV", no_pkg.as_os_str())];
+
+    // 1. Second import breaks and the first missing-tear_host error is printed again at exit.
+    let p1 = Project::new();
+    p1.install("counter.tear.ts", fixtures::COUNTER);
+    p1.install(
+        "tear_host/__init__.py",
+        "raise RuntimeError('broken checkout helper')\n",
+    );
+    p1.install(
+        "tests/check.tear.py",
+        &format!(
+            "import atexit, sys, traceback\n\
+             from pathlib import Path\n\
+             try:\n\
+             \x20   import tear_host\n\
+             except ModuleNotFoundError as missing:\n\
+             \x20   atexit.register(traceback.print_exception, missing)\n\
+             \x20   sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n\
+             {PY_COUNTER}"
+        ),
+    );
+    let out1 = run(&bin, p1.path(), &["test", "--runs", "1"], &env);
+    assert_eq!(out1.status.code(), Some(3), "{}", said(&out1));
+    assert!(
+        said(&out1).contains("tests/check.tear.py"),
+        "{}",
+        said(&out1)
+    );
+    assert!(
+        said(&out1).contains("broken checkout helper"),
+        "{}",
+        said(&out1)
+    );
+
+    // 2. Startup assertion fails and an atexit cleanup function then imports tear_host.
+    let p2 = Project::new();
+    p2.install("counter.tear.ts", fixtures::COUNTER);
+    p2.install(
+        "tests/check.tear.py",
+        &format!(
+            "import atexit\n\
+             @atexit.register\n\
+             def cleanup():\n\
+             \x20   import tear_host\n\
+             assert False, 'startup assertion'\n\
+             {PY_COUNTER}"
+        ),
+    );
+    let out2 = run(&bin, p2.path(), &["test", "--runs", "1"], &env);
+    assert_eq!(out2.status.code(), Some(3), "{}", said(&out2));
+    assert!(
+        said(&out2).contains("tests/check.tear.py"),
+        "{}",
+        said(&out2)
+    );
+    assert!(said(&out2).contains("startup assertion"), "{}", said(&out2));
+}
