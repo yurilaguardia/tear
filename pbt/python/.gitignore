@@ -6,3 +6,5 @@ __pycache__/
 dist/
 build/
 .tear-failures/
+src/tear_pbt/_core/*.so
+src/tear_pbt/_core/*.dll

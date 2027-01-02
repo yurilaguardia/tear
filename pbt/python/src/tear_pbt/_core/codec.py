@@ -21,6 +21,15 @@ _SPAN = struct.Struct("<BII")
 _ATOM = struct.Struct("<QQQ")
 
 
+def sanitize_utf8(value: str) -> str:
+    """Replace lone surrogates so diagnostic strings remain valid UTF-8 for FFI."""
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 class Writer:
     __slots__ = ("_buf",)
 

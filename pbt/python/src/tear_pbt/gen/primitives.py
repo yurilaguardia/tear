@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import math
 from collections.abc import Sequence
 from typing import Any, TypeVar
@@ -107,6 +108,70 @@ def _copy_shared(value: Any, memo: dict[int, Any] | None = None) -> Any:
         return out_set
     if t is bytearray:
         return bytearray(value)
+    if t is collections.deque:
+        if memo is None:
+            memo = {}
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        out_deque: collections.deque[Any] = collections.deque(maxlen=value.maxlen)
+        memo[obj_id] = out_deque
+        out_deque.extend(_copy_shared(x, memo) for x in value)
+        return out_deque
+    if t is collections.Counter:
+        if memo is None:
+            memo = {}
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        out_counter: collections.Counter[Any] = collections.Counter()
+        memo[obj_id] = out_counter
+        for k, v in value.items():
+            out_counter[_copy_shared(k, memo)] = _copy_shared(v, memo)
+        return out_counter
+    if t is collections.OrderedDict:
+        if memo is None:
+            memo = {}
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        out_od: collections.OrderedDict[Any, Any] = collections.OrderedDict()
+        memo[obj_id] = out_od
+        for k, v in value.items():
+            out_od[_copy_shared(k, memo)] = _copy_shared(v, memo)
+        return out_od
+    if t is collections.defaultdict:
+        if memo is None:
+            memo = {}
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        out_dd: collections.defaultdict[Any, Any] = collections.defaultdict(value.default_factory)
+        memo[obj_id] = out_dd
+        for k, v in value.items():
+            out_dd[_copy_shared(k, memo)] = _copy_shared(v, memo)
+        return out_dd
+    if t is collections.UserDict:
+        if memo is None:
+            memo = {}
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        out_ud: collections.UserDict[Any, Any] = collections.UserDict()
+        memo[obj_id] = out_ud
+        for k, v in value.data.items():
+            out_ud.data[_copy_shared(k, memo)] = _copy_shared(v, memo)
+        return out_ud
+    if t is collections.UserList:
+        if memo is None:
+            memo = {}
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        out_ul: collections.UserList[Any] = collections.UserList()
+        memo[obj_id] = out_ul
+        out_ul.data.extend(_copy_shared(x, memo) for x in value.data)
+        return out_ul
     if t is tuple:
         if memo is None:
             memo = {}

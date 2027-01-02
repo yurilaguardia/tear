@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
@@ -10,13 +11,23 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import time
 from typing import Any, TypeVar
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
+
 from ._core import (
+    CoreError,
     FailureDbEntry,
     FailureOrigin,
+    TokenDecodeError,
+    rank_of,
     sanitize_test_id as _core_sanitize_test_id,
+    token_decode,
 )
 
 T = TypeVar("T")
@@ -31,6 +42,19 @@ ROOT_MARKERS: tuple[str, ...] = (
 
 _LOCK_ATTEMPTS = 500
 _MARKER_RE = re.compile(r"^([0-9a-f]+)-(\d+)-[0-9a-f]{16}$")
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = os.path.abspath(os.fspath(path))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
 
 
 def detect_workspace_root(start_dir: str | os.PathLike[str] | None = None) -> Path:
@@ -70,24 +94,33 @@ def _warn_io(action: str, path: Path, err: BaseException) -> None:
     sys.stderr.write(f"tear: could not {action} {path}: {err}\n")
 
 
-def _scope_sort_key(value: str | None) -> tuple[int, str]:
-    if value is None:
-        return (0, "")
-    return (1, value)
+@dataclass(frozen=True, slots=True)
+class _SavedRow:
+    entry: FailureDbEntry
+    has_test_file: bool
+    raw_line: str | None = None
 
 
-def _entry_sort_key(entry: FailureDbEntry) -> tuple[Any, ...]:
+def _row_sort_key(row: _SavedRow) -> tuple[Any, ...]:
+    entry = row.entry
+    if not row.has_test_file:
+        file_key = (0, "")
+    elif entry.test_file is None:
+        file_key = (1, "")
+    else:
+        file_key = (2, entry.test_file)
+    desc_key = (0, "") if entry.describe_path is None else (1, entry.describe_path)
     return (
         entry.origin.property,
         entry.origin.operator,
         entry.origin.verdict,
         entry.test_id,
-        _scope_sort_key(entry.test_file),
-        _scope_sort_key(entry.describe_path),
+        file_key,
+        desc_key,
     )
 
 
-def _parse_entry(parsed: Any) -> FailureDbEntry | None:
+def _parse_row(parsed: Any, raw_line: str) -> _SavedRow | None:
     if not isinstance(parsed, dict):
         return None
     if parsed.get("v") != 1:
@@ -97,6 +130,7 @@ def _parse_entry(parsed: Any) -> FailureDbEntry | None:
     flaky = parsed.get("flaky")
     recorded_at = parsed.get("recordedAt")
     origin = parsed.get("origin")
+    has_test_file = "testFile" in parsed
     test_file = parsed.get("testFile")
     describe_path = parsed.get("describePath")
     if not (
@@ -114,36 +148,73 @@ def _parse_entry(parsed: Any) -> FailureDbEntry | None:
     verdict = origin.get("verdict")
     if not (isinstance(prop, str) and isinstance(op, str) and isinstance(verdict, str)):
         return None
-    return FailureDbEntry(
-        test_id=test_id,
-        origin=FailureOrigin(property=prop, operator=op, verdict=verdict),
-        token=token,
-        flaky=flaky,
-        recorded_at=recorded_at,
-        v=1,
-        test_file=test_file,
-        describe_path=describe_path,
+    return _SavedRow(
+        entry=FailureDbEntry(
+            test_id=test_id,
+            origin=FailureOrigin(property=prop, operator=op, verdict=verdict),
+            token=token,
+            flaky=flaky,
+            recorded_at=recorded_at,
+            v=1,
+            test_file=test_file,
+            describe_path=describe_path,
+        ),
+        has_test_file=has_test_file,
+        raw_line=raw_line,
     )
 
 
-def _read_entries(path: Path) -> list[FailureDbEntry]:
+def _serialize_row(row: _SavedRow) -> str:
+    if row.raw_line is not None:
+        return row.raw_line
+    entry = row.entry
+    payload: dict[str, Any] = {
+        "v": 1,
+        "testId": entry.test_id,
+        "origin": {
+            "property": entry.origin.property,
+            "operator": entry.origin.operator,
+            "verdict": entry.origin.verdict,
+        },
+        "token": entry.token,
+        "flaky": entry.flaky,
+        "recordedAt": entry.recorded_at,
+    }
+    if row.has_test_file or entry.test_file is not None:
+        payload["testFile"] = entry.test_file
+    if entry.describe_path is not None:
+        payload["describePath"] = entry.describe_path
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _read_rows(path: Path) -> list[_SavedRow]:
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
         return []
-    entries: list[FailureDbEntry] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
+    rows: list[_SavedRow] = []
+    # Split strictly on LF so Unicode line separators (e.g. U+2028) inside JSON strings stay intact,
+    # and decode each line individually so one corrupt UTF-8 line never blocks valid rows.
+    for chunk in raw.split(b"\n"):
+        if chunk.endswith(b"\r"):
+            chunk = chunk[:-1]
+        if not chunk:
             continue
         try:
-            parsed = json.loads(line)
+            text_line = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        stripped = text_line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
         except json.JSONDecodeError:
             continue
-        entry = _parse_entry(parsed)
-        if entry is not None:
-            entries.append(entry)
-    return entries
+        row = _parse_row(parsed, text_line)
+        if row is not None:
+            rows.append(row)
+    return rows
 
 
 def _is_sharing_violation(err: OSError) -> bool:
@@ -187,7 +258,7 @@ def _reap_failure_lock(lock: Path, host_hash: str) -> None:
             raise
 
 
-def _with_failure_lock(path: Path, work: Callable[[], T]) -> T:
+def _with_dir_lock(path: Path, work: Callable[[], T]) -> T:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = Path(f"{path}.lock")
     host_hash = hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()
@@ -224,6 +295,98 @@ def _with_failure_lock(path: Path, work: Callable[[], T]) -> T:
             shutil.rmtree(staged, ignore_errors=True)
 
 
+def _with_flock(path: Path, work: Callable[[], T]) -> T:
+    assert _fcntl is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(f"{path}.lock")
+    while True:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                st_path = os.stat(lock_path)
+                st_fd = os.fstat(fd)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            if st_path.st_ino != st_fd.st_ino or st_path.st_dev != st_fd.st_dev:
+                os.close(fd)
+                continue
+            try:
+                return work()
+            finally:
+                try:
+                    os.unlink(lock_path)
+                except FileNotFoundError:
+                    pass
+                os.close(fd)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+
+def _with_failure_lock(path: Path, work: Callable[[], T]) -> T:
+    tlock = _thread_lock_for(path)
+    with tlock:
+        if _fcntl is not None:
+            return _with_flock(path, work)
+        return _with_dir_lock(path, work)
+
+
+def _base_key(entry: FailureDbEntry) -> tuple[Any, ...]:
+    return (
+        entry.v,
+        entry.test_id,
+        entry.origin.property,
+        entry.origin.operator,
+        entry.origin.verdict,
+        entry.token,
+        entry.flaky,
+        entry.recorded_at,
+    )
+
+
+def _row_key(row: _SavedRow) -> tuple[Any, ...]:
+    return (
+        _base_key(row.entry),
+        row.has_test_file,
+        row.entry.test_file,
+        row.entry.describe_path,
+    )
+
+
+def _legacy_token_file(token: str) -> str | None:
+    try:
+        dec = token_decode(token)
+        return dec.identity.file if dec.identity is not None else None
+    except (TokenDecodeError, CoreError, ValueError):
+        return None
+
+
+def _simpler_token(new_token: str, old_token: str) -> bool:
+    if new_token == old_token:
+        return False
+    try:
+        newer = token_decode(new_token).tape.atoms
+    except (TokenDecodeError, CoreError, ValueError):
+        return False
+    try:
+        older = token_decode(old_token).tape.atoms
+    except (TokenDecodeError, CoreError, ValueError):
+        return True
+    if len(newer) != len(older):
+        return len(newer) < len(older)
+    for a, b in zip(newer, older, strict=True):
+        x = rank_of(a.value, a.width, a.shrink_toward)
+        y = rank_of(b.value, b.width, b.shrink_toward)
+        if x != y:
+            return x < y
+    return False
+
+
 class FailureFile:
     def __init__(
         self, test_id: str, directory: str | os.PathLike[str] | None
@@ -232,14 +395,33 @@ class FailureFile:
             None if directory is None else Path(directory) / sanitize_test_id(test_id)
         )
 
-    def load(self) -> list[FailureDbEntry] | None:
+    def load_rows(self) -> list[_SavedRow] | None:
         if self.path is None:
             return None
         try:
-            return _read_entries(self.path)
+            return _read_rows(self.path)
         except OSError as err:
             _warn_io("read saved failures from", self.path, err)
             return []
+
+    def load(self) -> list[FailureDbEntry] | None:
+        rows = self.load_rows()
+        if rows is None:
+            return None
+        return [row.entry for row in rows]
+
+    def update_rows(
+        self, change: Callable[[list[_SavedRow]], Sequence[_SavedRow]]
+    ) -> str | None:
+        if self.path is None:
+            return None
+        try:
+            return _with_failure_lock(
+                self.path, lambda: self._save_rows(change(_read_rows(self.path)))
+            )
+        except (OSError, TimeoutError) as err:
+            _warn_io("save failures to", self.path, err)
+            return None
 
     def update(
         self, change: Callable[[list[FailureDbEntry]], Sequence[FailureDbEntry]]
@@ -248,16 +430,17 @@ class FailureFile:
             return None
         try:
             return _with_failure_lock(
-                self.path, lambda: self.save(change(_read_entries(self.path)))
+                self.path,
+                lambda: self.save(change([row.entry for row in _read_rows(self.path)])),
             )
         except (OSError, TimeoutError) as err:
-            _warn_io("update saved failures at", self.path, err)
+            _warn_io("save failures to", self.path, err)
             return None
 
-    def save(self, entries: Sequence[FailureDbEntry]) -> str | None:
+    def _save_rows(self, rows: Sequence[_SavedRow]) -> str | None:
         if self.path is None:
             return None
-        if not entries:
+        if not rows:
             try:
                 self.path.unlink()
             except FileNotFoundError:
@@ -267,26 +450,8 @@ class FailureFile:
                 return None
             return str(self.path)
 
-        sorted_entries = sorted(entries, key=_entry_sort_key)
-        lines: list[str] = []
-        for entry in sorted_entries:
-            payload: dict[str, Any] = {
-                "v": 1,
-                "testId": entry.test_id,
-                "origin": {
-                    "property": entry.origin.property,
-                    "operator": entry.origin.operator,
-                    "verdict": entry.origin.verdict,
-                },
-                "token": entry.token,
-                "flaky": entry.flaky,
-                "recordedAt": entry.recorded_at,
-            }
-            if entry.test_file is not None:
-                payload["testFile"] = entry.test_file
-            if entry.describe_path is not None:
-                payload["describePath"] = entry.describe_path
-            lines.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        sorted_rows = sorted(rows, key=_row_sort_key)
+        lines = [_serialize_row(row) for row in sorted_rows]
 
         tmp_path = Path(f"{self.path}.tmp-{os.getpid()}-{os.urandom(6).hex()}")
         try:
@@ -301,3 +466,118 @@ class FailureFile:
             _warn_io("save failures to", self.path, err)
             return None
         return str(self.path)
+
+    def save(self, entries: Sequence[FailureDbEntry]) -> str | None:
+        rows = [
+            _SavedRow(entry=e, has_test_file=e.test_file is not None, raw_line=None)
+            for e in entries
+        ]
+        return self._save_rows(rows)
+
+
+class ScopedFailureFile:
+    """The slice of a shared failure file owned by one `(test_id, test_file)` property.
+
+    Foreign entries (other `test_id`s, other `test_file`s, or entries with a foreign
+    `describePath`) are hidden from this run's core and preserved byte-for-byte on write.
+    Writes compute a delta relative to the snapshot handed to the core and apply it under
+    an interprocess lock so concurrent workers cannot overwrite each other's failures.
+    """
+
+    def __init__(
+        self,
+        file: FailureFile,
+        test_id: str,
+        test_file: str | None,
+    ) -> None:
+        self._file = file
+        self._test_id = test_id
+        self._test_file = test_file
+        self._visible: list[_SavedRow] = []
+
+    @property
+    def path(self) -> Path | None:
+        return self._file.path
+
+    def _owns(self, row: _SavedRow) -> bool:
+        entry = row.entry
+        if entry.test_id != self._test_id:
+            return False
+        if entry.describe_path is not None:
+            return False
+        if row.has_test_file:
+            return entry.test_file == self._test_file
+        # Legacy entry without `testFile`: check decoded token's file identity when present.
+        tok_file = _legacy_token_file(entry.token)
+        return tok_file is None or tok_file == self._test_file
+
+    def load(self) -> list[FailureDbEntry] | None:
+        all_rows = self._file.load_rows()
+        if all_rows is None:
+            return None
+        self._visible = [row for row in all_rows if self._owns(row)]
+        return [row.entry for row in self._visible]
+
+    def save(self, entries: Sequence[FailureDbEntry]) -> str | None:
+        if self._file.path is None:
+            return None
+        remaining = list(self._visible)
+        updates: list[_SavedRow] = []
+        for e in entries:
+            key = _base_key(e)
+            idx = next(
+                (i for i, old in enumerate(remaining) if _base_key(old.entry) == key),
+                -1,
+            )
+            if idx >= 0:
+                remaining.pop(idx)
+                continue
+            scoped_entry = FailureDbEntry(
+                test_id=e.test_id,
+                origin=e.origin,
+                token=e.token,
+                flaky=e.flaky,
+                recorded_at=e.recorded_at,
+                v=e.v,
+                test_file=self._test_file,
+                describe_path=None,
+            )
+            updates.append(_SavedRow(entry=scoped_entry, has_test_file=True, raw_line=None))
+
+        if not updates and not remaining:
+            return str(self._file.path)
+
+        def _apply(latest: list[_SavedRow]) -> list[_SavedRow]:
+            observed = list(remaining)
+            kept: list[_SavedRow] = []
+            for row in latest:
+                if not self._owns(row):
+                    kept.append(row)
+                    continue
+                idx = next(
+                    (i for i, old in enumerate(observed) if _row_key(old) == _row_key(row)),
+                    -1,
+                )
+                if idx >= 0:
+                    observed.pop(idx)
+                    continue
+                kept.append(row)
+
+            for u in updates:
+                idx = next(
+                    (
+                        i
+                        for i, old in enumerate(kept)
+                        if old.has_test_file
+                        and self._owns(old)
+                        and old.entry.origin == u.entry.origin
+                    ),
+                    -1,
+                )
+                if idx < 0:
+                    kept.append(u)
+                elif u.entry.flaky or _simpler_token(u.entry.token, kept[idx].entry.token):
+                    kept[idx] = u
+            return kept
+
+        return self._file.update_rows(_apply)

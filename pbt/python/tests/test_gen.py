@@ -864,3 +864,87 @@ def test_planted_bugs_are_caught() -> None:
     for seed in range(50):
         v = gen.float32(-1.0, 1.0, allow_neg_zero=False).draw(ChoiceSource.for_exploration(seed))
         assert not (v == 0.0 and math.copysign(1.0, v) < 0)
+
+
+def test_constant_copies_stdlib_collections() -> None:
+    import collections
+
+    orig_deque: collections.deque[int] = collections.deque([1, 2], maxlen=5)
+    g_deque = gen.constant(orig_deque)
+    d1 = g_deque.draw(ChoiceSource.for_exploration(1))
+    d2 = g_deque.draw(ChoiceSource.for_exploration(2))
+    assert d1 is not orig_deque and d2 is not orig_deque and d1 is not d2
+    assert d1.maxlen == 5 and d2.maxlen == 5
+    d1.append(99)
+    assert list(d2) == [1, 2]
+    assert list(orig_deque) == [1, 2]
+
+    orig_counter = collections.Counter({"a": 1})
+    g_counter = gen.constant(orig_counter)
+    c1 = g_counter.draw(ChoiceSource.for_exploration(1))
+    c2 = g_counter.draw(ChoiceSource.for_exploration(2))
+    assert type(c1) is collections.Counter and c1 is not c2
+    c1["b"] = 3
+    assert c2 == collections.Counter({"a": 1})
+
+    orig_od = collections.OrderedDict([("x", [1]), ("y", [2])])
+    g_od = gen.constant(orig_od)
+    od1 = g_od.draw(ChoiceSource.for_exploration(1))
+    od2 = g_od.draw(ChoiceSource.for_exploration(2))
+    assert type(od1) is collections.OrderedDict and od1 is not od2
+    od1["x"].append(7)
+    assert od2["x"] == [1]
+
+    orig_dd: collections.defaultdict[str, list[int]] = collections.defaultdict(list, {"k": [1]})
+    g_dd = gen.constant(orig_dd)
+    dd1 = g_dd.draw(ChoiceSource.for_exploration(1))
+    dd2 = g_dd.draw(ChoiceSource.for_exploration(2))
+    assert type(dd1) is collections.defaultdict and dd1.default_factory is list
+    dd1["k"].append(9)
+    dd1["missing"].append(4)
+    assert dict(dd2) == {"k": [1]}
+
+    orig_ud = collections.UserDict({"a": [1]})
+    g_ud = gen.constant(orig_ud)
+    ud1 = g_ud.draw(ChoiceSource.for_exploration(1))
+    ud2 = g_ud.draw(ChoiceSource.for_exploration(2))
+    assert type(ud1) is collections.UserDict and ud1 is not ud2
+    ud1["a"].append(5)
+    assert ud2["a"] == [1]
+
+    orig_ul = collections.UserList([[1], [2]])
+    g_ul = gen.constant(orig_ul)
+    ul1 = g_ul.draw(ChoiceSource.for_exploration(1))
+    ul2 = g_ul.draw(ChoiceSource.for_exploration(2))
+    assert type(ul1) is collections.UserList and ul1 is not ul2
+    ul1[0].append(8)
+    assert ul2[0] == [1]
+
+
+def test_set_and_dict_deduplicate_equal_python_keys() -> None:
+    k = gen.constant_from(0, 0.0, False, 1, 1.0, True)
+    g_set = gen.set(k, 2, 2)
+    g_dict = gen.dict(k, gen.int(1, 9), 2, 2)
+
+    for s in sample(g_set, seed=1, count=20):
+        assert len(s.value) == 2
+        assert regenerate(g_set, s.token) == s.value
+
+    for s in sample(g_dict, seed=1, count=20):
+        assert len(s.value) == 2
+        assert regenerate(g_dict, s.token) == s.value
+
+    # Only one distinct Python key exists among (1, 1.0, True), so min_len=2 must reject.
+    impossible_set = gen.set(gen.constant_from(1, 1.0, True), 2, 2)
+    with pytest.raises(SampleError):
+        sample(impossible_set, seed=1, count=1)
+
+    impossible_dict = gen.dict(gen.constant_from(0, 0.0, False), gen.int(1, 9), 2, 2)
+    with pytest.raises(SampleError):
+        sample(impossible_dict, seed=1, count=1)
+
+    # First value for a key must win in gen.dict (not overwritten by a duplicate numeric key).
+    g_nan_set = gen.set(gen.constant_from(float("nan"), 1.0), 1, 2)
+    for s in sample(g_nan_set, seed=7, count=15):
+        nan_count = sum(1 for v in s.value if isinstance(v, float) and math.isnan(v))
+        assert nan_count <= 1

@@ -152,7 +152,10 @@ def test_pytest_subprocess_replay_command_and_warnings(tmp_path: Path) -> None:
     assert "\n    42\n" in combined or "    42" in combined
     assert list((tmp_path / ".tear-failures").glob("*.jsonl"))
 
-    m = re.search(r"Replay natively:\s+(PBT_REPLAY=(\S+)\s+pytest\s+(.+))", combined)
+    m = re.search(
+        r"Replay natively:\s+(PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+))",
+        combined,
+    )
     assert m is not None, f"missing Replay natively line in:\n{combined}"
     token = m.group(2)
     pytest_target = shlex.split(m.group(3).strip())
@@ -313,3 +316,234 @@ def test_pytest_unrunnable_async_and_generator_fail_with_usage_error(tmp_path: P
     assert "UsageError" in combined
     assert "RuntimeWarning" not in combined
     assert not (failure_dir.exists() and list(failure_dir.glob("*.jsonl")))
+
+
+def test_pytest_skip_or_xfail_during_shrinking_preserves_failure(tmp_path: Path) -> None:
+    failure_dir = tmp_path / ".tear-failures"
+    test_file = tmp_path / "test_shrink_skip.py"
+    test_file.write_text(
+        "import unittest\n"
+        "import pytest\n"
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        "@pytest.mark.parametrize('abort', [pytest.skip, pytest.xfail, unittest.SkipTest])\n"
+        "@settings(seed=1, max_runs=1)\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_shrinking(abort, x: int) -> None:\n"
+        "    if x == 0:\n"
+        "        raise abort('unsupported case')\n"
+        "    assert x == 0, 'bug'\n",
+        encoding="utf-8",
+    )
+    res = _run_pytest_subprocess(
+        ["-rsx", str(test_file.name)],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+    )
+    combined = res.stdout + res.stderr
+    assert res.returncode != 0, combined
+    assert "3 failed" in combined, combined
+    assert "skipped" not in combined.lower(), combined
+    assert "xfailed" not in combined.lower(), combined
+    assert len(list(failure_dir.glob("*.jsonl"))) == 3
+
+
+def test_pytest_param_id_with_parentheses_preserves_identity_and_replay(tmp_path: Path) -> None:
+    failure_dir = tmp_path / ".tear-failures"
+    test_file = tmp_path / "test_paren_param.py"
+    test_file.write_text(
+        "import pytest\n"
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        "@pytest.mark.parametrize('mode', ['large (default)', 'large (preview)'])\n"
+        "@given(gen.int(0, 100))\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "def test_format(mode: str, x: int) -> None:\n"
+        "    assert mode != 'large (preview)'\n",
+        encoding="utf-8",
+    )
+    res = _run_pytest_subprocess(
+        ["test_paren_param.py::test_format[large (preview)]"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+    )
+    combined = res.stdout + res.stderr
+    assert res.returncode != 0, combined
+
+    m = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        combined,
+    )
+    assert m is not None, f"missing Replay natively line in:\n{combined}"
+    token = m.group(1)
+    target_args = shlex.split(m.group(2).strip())
+    assert any("large (preview)" in a for a in target_args), target_args
+
+    # Printed replay command reproduces the failure on the exact single case.
+    replay_ok = _run_pytest_subprocess(
+        target_args,
+        cwd=tmp_path,
+        extra_env={"PBT_REPLAY": token, "PBT_FAILURE_DIR": "none"},
+    )
+    assert replay_ok.returncode != 0, replay_ok.stdout + replay_ok.stderr
+    assert "collected 1 item" in replay_ok.stdout
+    assert "1 failed" in replay_ok.stdout
+
+    # Replaying that token against the sibling param must fail with identity mismatch!
+    sibling = _run_pytest_subprocess(
+        ["test_paren_param.py::test_format[large (default)]"],
+        cwd=tmp_path,
+        extra_env={"PBT_REPLAY": token, "PBT_FAILURE_DIR": "none"},
+    )
+    assert sibling.returncode != 0, sibling.stdout + sibling.stderr
+    assert "this token belongs to" in (sibling.stdout + sibling.stderr)
+
+
+def test_pytest_fail_and_raises_shrink_save_and_respect_xfail_example(tmp_path: Path) -> None:
+    failure_dir = tmp_path / ".tear-failures"
+    test_file = tmp_path / "test_pytest_outcomes.py"
+    test_file.write_text(
+        "import pytest\n"
+        "from tear_pbt import gen, given, settings, xfail_example\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "@xfail_example(999)\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "def test_expected_failure(x: int) -> None:\n"
+        "    if x == 999:\n"
+        "        pytest.fail('known bug')\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "@settings(seed=7, max_runs=50)\n"
+        "def test_fail_call(x: int) -> None:\n"
+        "    if x >= 10:\n"
+        "        pytest.fail('bug')\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "@settings(seed=7, max_runs=50)\n"
+        "def test_raises_failure(x: int) -> None:\n"
+        "    if x >= 10:\n"
+        "        with pytest.raises(IndexError):\n"
+        "            pass\n",
+        encoding="utf-8",
+    )
+    res_xfail = _run_pytest_subprocess(
+        ["test_pytest_outcomes.py::test_expected_failure"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+    )
+    assert res_xfail.returncode == 0, res_xfail.stdout + res_xfail.stderr
+    assert "1 passed" in res_xfail.stdout
+
+    for name in ("test_fail_call", "test_raises_failure"):
+        res = _run_pytest_subprocess(
+            [f"test_pytest_outcomes.py::{name}"],
+            cwd=tmp_path,
+            extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+        )
+        combined = res.stdout + res.stderr
+        assert res.returncode != 0, combined
+        assert "PropertyFailureError" in combined, combined
+        assert "Minimal counterexample:" in combined, combined
+        assert "\n    10\n" in combined or "    10" in combined, combined
+        assert "Replay natively:" in combined, combined
+        assert (failure_dir / f"{name}.jsonl").is_file()
+
+
+def test_pytest_replay_command_from_subdir_and_module_invocation(tmp_path: Path) -> None:
+    import shutil
+
+    # 1. Running pytest from a subdirectory below pytest.ini must print a cwd-relative replay path.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_sub.py").write_text(
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "def test_simple(x: int) -> None:\n"
+        "    assert False, 'boom'\n",
+        encoding="utf-8",
+    )
+
+    res_sub = _run_pytest_subprocess(
+        ["test_sub.py::test_simple"],
+        cwd=tests_dir,
+        extra_env={"PBT_FAILURE_DIR": "none"},
+    )
+    combined_sub = res_sub.stdout + res_sub.stderr
+    assert res_sub.returncode != 0, combined_sub
+    m_sub = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        combined_sub,
+    )
+    assert m_sub is not None, combined_sub
+    tok_sub = m_sub.group(1)
+    target_sub = shlex.split(m_sub.group(2).strip())
+    assert target_sub == ["test_sub.py::test_simple"], target_sub
+
+    replay_sub = _run_pytest_subprocess(
+        target_sub,
+        cwd=tests_dir,
+        extra_env={"PBT_REPLAY": tok_sub, "PBT_FAILURE_DIR": "none"},
+    )
+    assert replay_sub.returncode != 0, replay_sub.stdout + replay_sub.stderr
+    assert "collected 1 item" in replay_sub.stdout
+    assert "1 failed" in replay_sub.stdout
+
+    # 2. Running via `python -m pytest` with a local cwd module must print `python3 -m pytest ...`.
+    (tmp_path / "app_local_mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tests_dir / "test_local_mod.py").write_text(
+        "import app_local_mod\n"
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "def test_uses_mod(x: int) -> None:\n"
+        "    assert app_local_mod.VALUE == 2\n",
+        encoding="utf-8",
+    )
+    res_mod = _run_pytest_subprocess(
+        ["tests/test_local_mod.py::test_uses_mod"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": "none"},
+    )
+    combined_mod = res_mod.stdout + res_mod.stderr
+    assert res_mod.returncode != 0, combined_mod
+    m_mod = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(python3\s+-m\s+pytest)\s+(.+)",
+        combined_mod,
+    )
+    assert m_mod is not None, f"expected `python3 -m pytest` in:\n{combined_mod}"
+    tok_mod = m_mod.group(1)
+    target_mod = shlex.split(m_mod.group(3).strip())
+
+    replay_mod = _run_pytest_subprocess(
+        target_mod,
+        cwd=tmp_path,
+        extra_env={"PBT_REPLAY": tok_mod, "PBT_FAILURE_DIR": "none"},
+    )
+    assert replay_mod.returncode != 0, replay_mod.stdout + replay_mod.stderr
+    assert "ModuleNotFoundError" not in (replay_mod.stdout + replay_mod.stderr)
+    assert "1 failed" in replay_mod.stdout
+
+    # 3. Direct `pytest` binary invocation still prints bare `pytest ...`.
+    pytest_bin = shutil.which("pytest")
+    if pytest_bin is not None:
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(PBT_SRC),
+            "PBT_FAILURE_DIR": "none",
+        }
+        env.pop("PYTEST_CURRENT_TEST", None)
+        res_bin = subprocess.run(
+            [pytest_bin, "test_sub.py::test_simple"],
+            cwd=str(tests_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        out_bin = res_bin.stdout + res_bin.stderr
+        assert "Replay natively:" in out_bin, out_bin
+        assert re.search(r"Replay natively:\s+PBT_REPLAY=\S+\s+pytest\s+test_sub\.py::test_simple", out_bin), out_bin
