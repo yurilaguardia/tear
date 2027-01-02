@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import io
 import json
 import os
@@ -1764,3 +1766,343 @@ def test_deliver_turn_rejected_as_protocol_error_on_single_node_host() -> None:
     assert "deliver" in replies[1].error.message
     assert replies[2].ok is True
     assert replies[3].ok is True
+
+
+def test_plain_assertion_identity_distinguishes_same_line_and_helper_calls() -> None:
+    def _inner(cond: bool, msg: str) -> None:
+        assert cond, msg
+
+    def _ensure(cond: bool, msg: str) -> None:
+        _inner(cond, msg)
+
+    class _BillingHost(Host[dict[str, Any], Any, Any, None]):
+        def open(self, ctx: HostCtx) -> dict[str, Any]:
+            return {"last": None}
+
+        def act(self, app: dict[str, Any], action: Any, ctx: HostCtx) -> Any:
+            app["last"] = action
+            return action
+
+    class _LocationTest(Test[None, Any]):
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+
+        def info(self) -> TestInfo:
+            return TestInfo(id=f"loc-{self._mode}", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"billing": _BillingHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[Any]]:
+            return [Choice.exact(1)]
+
+        def act(self, w: World[None], action: Any) -> None:
+            w.send("billing", action)
+
+        def reply(self, w: World[None], sent: Sent, reply: JsonValue) -> None:
+            assert isinstance(reply, dict)
+            price, stock = reply["price"], reply["stock"]
+            if self._mode == "same":
+                assert price > 0, "free order"; assert stock >= 0, "negative stock"
+            elif self._mode == "helper":
+                _ensure(price > 0, "free order")
+                _ensure(stock >= 0, "negative stock")
+            elif self._mode == "helper-same-line":
+                _ensure(price > 0, "free order"); _ensure(stock >= 0, "negative stock")
+
+        def check(self, w: World[None]) -> None:
+            last = w.app("billing")["last"]
+            if self._mode == "check-helper" and isinstance(last, dict):
+                _ensure(last["price"] > 0, "free order")
+                _ensure(last["stock"] >= 0, "negative stock")
+
+    free_order = {"price": 0, "stock": 9}
+    neg_stock = {"price": 4, "stock": -1}
+
+    for mode in ("same", "helper", "helper-same-line"):
+        replies = _run_requests(
+            _LocationTest(mode),
+            [
+                (1, _open_req()),
+                (2, ActRequest(node="main", now_ns=1_000, action=free_order)),
+                (3, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+                (4, ActRequest(node="main", now_ns=2_000, action=neg_stock)),
+                (5, ReplyRequest(node="main", now_ns=2_000, calls=[])),
+                (6, CloseRequest()),
+            ],
+        )
+        f1 = replies[2].failure
+        f2 = replies[4].failure
+        assert f1 is not None and f2 is not None
+        assert f1.name is not None and f2.name is not None
+        assert f1.name != f2.name, f"mode={mode} collided: {f1.name!r} == {f2.name!r}"
+        assert "/" not in f1.name and "\\" not in f1.name
+        assert "/" not in f2.name and "\\" not in f2.name
+        assert ":serve.py:" not in f1.name and ">serve.py:" not in f1.name
+        assert ":serve.py:" not in f2.name and ">serve.py:" not in f2.name
+        if "helper" in mode:
+            assert ">" in f1.name and ">" in f2.name
+
+    chk_replies = _run_requests(
+        _LocationTest("check-helper"),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action=free_order)),
+            (3, CheckRequest(now_ns=1_000, calls=[])),
+            (4, ActRequest(node="main", now_ns=2_000, action=neg_stock)),
+            (5, CheckRequest(now_ns=2_000, calls=[])),
+            (6, CloseRequest()),
+        ],
+    )
+    cf1 = chk_replies[2].failure
+    cf2 = chk_replies[4].failure
+    assert cf1 is not None and cf2 is not None
+    assert cf1.name is not None and cf2.name is not None
+    assert cf1.name != cf2.name, f"check-helper collided: {cf1.name!r} == {cf2.name!r}"
+    assert ">" in cf1.name and ":serve.py:" not in cf1.name and ">serve.py:" not in cf1.name
+
+
+def test_plain_assertion_shrink_preserves_distinct_symptom_same_line_and_helper_e2e(
+    tmp_path: Path,
+) -> None:
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        pytest.skip("tear CLI binary not available (set TEAR_BIN to enable)")
+
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    script = tmp_path / "locations_host.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import sys
+            from tear_host import Choice, Host, Test, TestInfo, expect_eq, g, serve_tests
+
+            mode = sys.argv[1]
+
+
+            def ensure(condition, message):
+                assert condition, message
+
+
+            class Billing(Host):
+                def open(self, ctx):
+                    return None
+
+                def act(self, app, qty, ctx):
+                    return {
+                        "price": 0 if qty == 1 else 2 * qty,
+                        "stock": -1 if qty > 1 else 10 - qty,
+                    }
+
+
+            class Checkout(Test):
+                def info(self):
+                    return TestInfo(id="location", hosts=["billing"], max_steps=1)
+
+                def hosts(self):
+                    return {"billing": Billing()}
+
+                def choices(self, w):
+                    return [Choice.generated("buy", g.int(1, 9))]
+
+                def act(self, w, action):
+                    w.send("billing", action)
+
+                def reply(self, w, sent, reply):
+                    price, stock = reply["price"], reply["stock"]
+                    if mode == "same":
+                        assert price > 0, "free order"; assert stock >= 0, "negative stock"
+                    elif mode == "helper":
+                        ensure(price > 0, "free order")
+                        ensure(stock >= 0, "negative stock")
+                    elif mode == "multi":
+                        assert (
+                            price > 0
+                        ), "free order"
+                        assert (
+                            stock >= 0
+                        ), "negative stock"
+                    elif mode == "named":
+                        expect_eq("priced", price > 0, True)
+                        expect_eq("available", stock >= 0, True)
+
+
+            serve_tests(Checkout())
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(src_dir)
+    )
+
+    for mode in ("same", "helper", "multi", "named"):
+        host_cmd = f"{sys.executable} {script} {mode}"
+        # 1. Single failing run (seed 42 starts with qty > 1 -> negative stock):
+        #    shrinking must preserve the original negative-stock symptom, not replace with free order.
+        unshrunk = subprocess.run(
+            [str(tear_bin), "test", "--host", host_cmd, "--seed", "42", "--runs", "1", "--no-shrink", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        shrunk = subprocess.run(
+            [str(tear_bin), "test", "--host", host_cmd, "--seed", "42", "--runs", "1", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert unshrunk.returncode == 1 and shrunk.returncode == 1
+        unshrunk_rep = json.loads(unshrunk.stdout)
+        shrunk_rep = json.loads(shrunk.stdout)
+        assert (
+            shrunk_rep["failure"]["kind"]["name"] == unshrunk_rep["failure"]["kind"]["name"]
+        ), f"mode={mode} changed symptom during shrink: {unshrunk_rep['failure']['kind']} -> {shrunk_rep['failure']['kind']}"
+        if mode != "named":
+            assert "negative stock" in shrunk_rep["failure"]["kind"]["message"], (
+                f"mode={mode} lost negative stock after shrink: {shrunk_rep['failure']['kind']}"
+            )
+
+        # 2. 12 trials with --keep-going must find 2 distinct failure operators.
+        batch = subprocess.run(
+            [str(tear_bin), "test", "--host", host_cmd, "--seed", "42", "--runs", "12", "--keep-going", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert batch.returncode == 1
+        batch_rep = json.loads(batch.stdout)
+        operators = {f["origin"]["operator"] for f in batch_rep["failures"]}
+        assert len(operators) == 2, f"mode={mode}: expected 2 operators, got {operators}"
+
+
+def test_check_and_choices_block_in_place_state_mutations() -> None:
+    @dataclasses.dataclass
+    class _Model:
+        items: list[int]
+        count: int = 0
+
+    class _StubHost(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 0
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            return action
+
+    def _make_test(
+        initial_state: Any,
+        mutate_fn: Any,
+        *,
+        in_choices: bool,
+    ) -> Test[Any, str]:
+        class _MutTest(Test[Any, str]):
+            def info(self) -> TestInfo:
+                return TestInfo(id="ro-mut", hosts=[])
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"h": _StubHost()}
+
+            def state(self) -> Any:
+                return copy.deepcopy(initial_state)
+
+            def choices(self, w: World[Any]) -> list[Choice[str]]:
+                if in_choices:
+                    mutate_fn(w)
+                return [Choice.exact("x")]
+
+            def act(self, w: World[Any], action: str) -> None:
+                w.send("h", action)
+
+            def check(self, w: World[Any]) -> None:
+                if not in_choices:
+                    mutate_fn(w)
+
+        return _MutTest()
+
+    cases: list[tuple[str, Any, Any]] = [
+        ("list-sort", [2, 1], lambda w: w.state.sort()),
+        ("list-append", [2, 1], lambda w: w.state.append(3)),
+        ("list-setitem", [2, 1], lambda w: w.state.__setitem__(0, 9)),
+        ("list-iadd", [2, 1], lambda w: w.state.__iadd__([3])),
+        ("dict-setitem", {"a": [2, 1]}, lambda w: w.state.__setitem__("b", 2)),
+        ("dict-delitem", {"a": [2, 1]}, lambda w: w.state.__delitem__("a")),
+        ("dict-update", {"a": [2, 1]}, lambda w: w.state.update({"b": 2})),
+        ("nested-list-append", {"a": [2, 1]}, lambda w: w.state["a"].append(9)),
+        ("nested-list-sort", {"a": [2, 1]}, lambda w: w.state["a"].sort()),
+        ("tuple-nested-list", ([2, 1],), lambda w: w.state[0].append(9)),
+        ("set-add", {1, 2}, lambda w: w.state.add(3)),
+        ("set-discard", {1, 2}, lambda w: w.state.discard(1)),
+        ("dataclass-attr", _Model([2, 1], 0), lambda w: setattr(w.state, "count", 5)),
+        ("dataclass-list", _Model([2, 1], 0), lambda w: w.state.items.sort()),
+    ]
+
+    for label, init, mutator in cases:
+        # 1. Mutation in check (boot check on open) -> DEFECT "check is read-only"
+        r_chk = _run_requests(_make_test(init, mutator, in_choices=False), [(1, _open_req())])
+        assert r_chk[0].ok is False and r_chk[0].error is not None, (
+            f"check mutation {label} was allowed!"
+        )
+        assert r_chk[0].error.kind is ErrorKind.DEFECT, (
+            f"check mutation {label} wrong kind: {r_chk[0].error}"
+        )
+        assert "check is read-only" in r_chk[0].error.message, (
+            f"check mutation {label} wrong msg: {r_chk[0].error.message}"
+        )
+
+        # 2. Mutation in choices -> DEFECT "choices is read-only"
+        #    (Skip JSON-unencodable states for OpenRequest state encoding: test via JSON-encodable check below)
+        if not isinstance(init, (set, tuple, _Model)):
+            r_ch = _run_requests(
+                _make_test(init, mutator, in_choices=True),
+                [(1, _open_req()), (2, ChoicesRequest(now_ns=1_000, calls=[])), (3, CloseRequest())],
+            )
+            assert r_ch[0].ok is True
+            assert r_ch[1].ok is False and r_ch[1].error is not None, (
+                f"choices mutation {label} was allowed!"
+            )
+            assert r_ch[1].error.kind is ErrorKind.DEFECT
+            assert "choices is read-only" in r_ch[1].error.message
+            assert r_ch[1].state == init
+
+    # Also test set / tuple / dataclass in choices directly on _Trial (no JSON state serialization needed)
+    from tear_host.serve import _Trial
+
+    for label, init, mutator in [
+        ("set-add", {1, 2}, lambda w: w.state.add(3)),
+        ("tuple-nested-list", ([2, 1],), lambda w: w.state[0].append(9)),
+        ("dataclass-attr", _Model([2, 1], 0), lambda w: setattr(w.state, "count", 5)),
+        ("dataclass-list", _Model([2, 1], 0), lambda w: w.state.items.sort()),
+    ]:
+        t = _make_test(init, mutator, in_choices=True)
+        trial = _Trial(t, t.info(), _open_req())
+        try:
+            with pytest.raises(HostError, match="choices is read-only"):
+                trial.choices(calls=[], now_ns=1_000, step=1, begin_step=True)
+            assert trial._state == init, f"{label} corrupted underlying _state: {trial._state!r}"
+        finally:
+            trial.close()
+
+    # Non-mutating reads in check & choices continue to work seamlessly.
+    def _clean_reads(w: World[Any]) -> None:
+        assert isinstance(w.state, dict)
+        assert isinstance(w.state["items"], list)
+        assert w.state == {"items": [2, 1]}
+        assert sorted(w.state["items"]) == [1, 2]
+        local_copy = w.state["items"].copy()
+        local_copy.sort()
+        assert local_copy == [1, 2]
+        deep = copy.deepcopy(w.state)
+        deep["items"].append(99)
+        assert w.state["items"] == [2, 1]
+        expect_eq("fifo", [2, 1], w.state["items"])
+
+    r_clean = _run_requests(
+        _make_test({"items": [2, 1]}, _clean_reads, in_choices=False),
+        [(1, _open_req()), (2, ChoicesRequest(now_ns=1_000, calls=[])), (3, CloseRequest())],
+    )
+    assert all(r.ok for r in r_clean), f"clean reads failed: {[r.error for r in r_clean if not r.ok]}"

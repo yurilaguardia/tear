@@ -72,14 +72,14 @@ tear test --host "python3 counter_host.py" --fixed
 
 Set `concurrency >= 2` on `TestInfo` to let `tear test --concurrency` submit multiple actions in one step:
 
-- **`asyncio` hosts**: Implement `async def open / act / settle / close` on `Host`. Each trial runs on a single persistent `asyncio.Runner` (closed on `close`), and `Host.round` automatically launches all actions in a round concurrently with `async_round` (`asyncio.create_task` + `asyncio.gather`).
+- **`asyncio` hosts**: Implement `async def open / act / settle / close` on `Host`. Each trial runs `async def` hooks on a single persistent `asyncio.Runner` (closed on `close`), and `Host.round` automatically launches all actions in a round concurrently with `async_round` (`asyncio.create_task` + `asyncio.gather`). Hooks that call `asyncio.get_running_loop()`, `asyncio.create_task()`, or `asyncio.gather()` must be declared `async def`. Plain synchronous `def` hooks run outside any event loop (so synchronous wrappers using `asyncio.run(...)` work normally); if a plain `def` hook returns a coroutine or other awaitable, tear awaits it on the trial's event loop.
 - **Multithreaded hosts**: Override `Host.round` and call `threaded_round(app, actions, fn, barrier=True)` to run each action on its own OS thread synchronized at a `threading.Barrier` so lock-free check-then-act races surface reliably.
 
 ## Limits & notes
 
 - **Synchronous local-host steps**: This helper runs each local-host step synchronously and does not emit `pending: true` replies (`allow_pending` is accepted on the wire codec only). When driving stand-in external services, start background work inside `Host.act` and return, then answer open service calls in a subsequent step.
 - **Default `Host.round` for synchronous hosts**: When `Host.act` is synchronous, the default `Host.round` runs the round's actions sequentially in order (matching Rust `tear-host`). Multithreaded apps using `concurrency >= 2` must override `Host.round` with `threaded_round`.
-- **Background tasks**: Detached `asyncio` tasks are not awaited automatically at step boundaries. Implement `Host.settle` to wait for background work before the host reports quiet. Uncaught exceptions in event-loop callbacks or detached tasks are captured and fail the trial.
+- **Background tasks**: Unfinished `asyncio` tasks are not awaited automatically at step boundaries—implement `Host.settle` to wait for background work before the host reports quiet. Uncaught exceptions in event-loop callbacks and completed tasks on the trial event loop (whether detached or retained by the app) are captured and fail the trial unless their exception was explicitly retrieved.
 - **Real time and OS threads**: Real wall-clock `asyncio.sleep(t > 0)` timers and OS thread interleaving order are outside the local host helper's determinism guarantees.
 
 ## Local checks
