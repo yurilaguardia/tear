@@ -482,7 +482,8 @@ def test_error_mapping_and_planted_bug_detection() -> None:
     assert replies[6].error is not None
     assert replies[6].error.kind is ErrorKind.ASSERT
     assert replies[6].failure is not None
-    assert replies[6].failure.name == "assert"
+    assert replies[6].failure.name is not None
+    assert replies[6].failure.name.startswith("plain_assert:test_serve.py:")
     assert "plain boom" in replies[6].failure.message
     assert replies[6].error.stack is not None
 
@@ -1037,3 +1038,729 @@ def test_end_to_end_with_tear_cli(tmp_path: Path) -> None:
     assert replay.returncode == 1, f"replay failed unexpectedly: {replay.stdout}\n{replay.stderr}"
     replay_report = json.loads(replay.stdout)
     assert replay_report["failure"]["kind"]["name"] == "total-agrees"
+
+
+def test_open_returning_none_still_closes_on_close_and_open_rollback() -> None:
+    events: list[str] = []
+
+    class _NoneHost(Host[None, str, str, None]):
+        def open(self, ctx: HostCtx) -> None:
+            events.append("open:none")
+            return None
+
+        def act(self, app: None, action: str, ctx: HostCtx) -> str:
+            return "ok"
+
+        def close(self, app: None, ctx: HostCtx) -> None:
+            events.append("close:none")
+
+    class _FailingSecondHost(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            if ctx.bug == "fail-second":
+                raise RuntimeError("second open failed")
+            events.append("open:second")
+            return 1
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            return "ok"
+
+        def close(self, app: int, ctx: HostCtx) -> None:
+            events.append("close:second")
+
+    class _NoneAppTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="none-app", hosts=[], bug="fail-second")
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"first": _NoneHost(), "second": _FailingSecondHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("go")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("first", action)
+
+    # Normal lifecycle: open returns None, close must still run.
+    replies = _run_requests(_NoneAppTest(), [(1, _open_req()), (2, CloseRequest())])
+    assert replies[0].ok is True and replies[1].ok is True
+    assert events == ["open:none", "open:second", "close:second", "close:none"]
+
+    # Rollback when second host fails open: first None-returning host must still close.
+    events.clear()
+    rollback_replies = _run_requests(_NoneAppTest(), [(1, _open_req(bug="fail-second"))])
+    assert rollback_replies[0].ok is False
+    assert events == ["open:none", "close:none"]
+
+
+def test_async_test_hooks_rejected_at_startup_and_runtime() -> None:
+    class _NoopHost(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 1
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            return action
+
+    # 1. Startup rejection for `async def` on any Test hook.
+    for hook in ("state", "choices", "act", "reply", "check"):
+
+        class _BaseTest(Test[int, str]):
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"async-{hook}", hosts=[])
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"h": _NoopHost()}
+
+            def choices(self, w: World[int]) -> list[Choice[str]]:
+                return [Choice.exact("x")]
+
+            def act(self, w: World[int], action: str) -> None:
+                w.send("h", action)
+
+        async def _async_hook(self: Any, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        bad_cls = type(f"_Async_{hook}", (_BaseTest,), {hook: _async_hook})
+        with pytest.raises(ValueError, match=f"Test\\.{hook}"):
+            _run_requests(bad_cls(), [(1, DescribeRequest())])
+
+    # 2. Runtime rejection when a plain sync Test hook returns a coroutine (no RuntimeWarning).
+    async def _coro() -> None:
+        return None
+
+    class _ReturningCoroTest(Test[Any, str]):
+        def __init__(self, hook: str) -> None:
+            self._hook = hook
+
+        def info(self) -> TestInfo:
+            return TestInfo(id=f"ret-coro-{self._hook}", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"h": _NoopHost()}
+
+        def state(self) -> Any:
+            if self._hook == "state":
+                return _coro()
+            return 0
+
+        def choices(self, w: World[Any]) -> Any:
+            if self._hook == "choices":
+                return _coro()
+            return [Choice.exact("x")]
+
+        def act(self, w: World[Any], action: str) -> Any:
+            if self._hook == "act":
+                return _coro()
+            w.send("h", action)
+            return None
+
+        def reply(self, w: World[Any], sent: Sent, reply: JsonValue) -> Any:
+            if self._hook == "reply":
+                return _coro()
+            return None
+
+        def check(self, w: World[Any]) -> Any:
+            if self._hook == "check":
+                return _coro()
+            return None
+
+    # state -> fails open with defect
+    r_state = _run_requests(_ReturningCoroTest("state"), [(1, _open_req())])
+    assert r_state[0].ok is False and r_state[0].error is not None
+    assert r_state[0].error.kind is ErrorKind.DEFECT
+
+    # check -> fails boot check on open with defect
+    r_check = _run_requests(_ReturningCoroTest("check"), [(1, _open_req())])
+    assert r_check[0].ok is False and r_check[0].error is not None
+    assert r_check[0].error.kind is ErrorKind.DEFECT
+
+    # choices -> fails choices with defect
+    r_choices = _run_requests(
+        _ReturningCoroTest("choices"),
+        [(1, _open_req()), (2, ChoicesRequest(now_ns=1_000, calls=[])), (3, CloseRequest())],
+    )
+    assert r_choices[1].ok is False and r_choices[1].error is not None
+    assert r_choices[1].error.kind is ErrorKind.DEFECT
+
+    # act -> fails act with defect
+    r_act = _run_requests(
+        _ReturningCoroTest("act"),
+        [(1, _open_req()), (2, ActRequest(node="main", now_ns=1_000, action="x")), (3, CloseRequest())],
+    )
+    assert r_act[1].ok is False and r_act[1].error is not None
+    assert r_act[1].error.kind is ErrorKind.DEFECT
+
+    # reply -> fails reply with defect
+    r_reply = _run_requests(
+        _ReturningCoroTest("reply"),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="x")),
+            (3, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (4, CloseRequest()),
+        ],
+    )
+    assert r_reply[2].ok is False and r_reply[2].error is not None
+    assert r_reply[2].error.kind is ErrorKind.DEFECT
+
+
+def test_plain_assertion_error_identity_distinguishes_actions_and_locations() -> None:
+    class _EchoHost(Host[dict[str, Any], Any, Any, None]):
+        def open(self, ctx: HostCtx) -> dict[str, Any]:
+            return {"last": None}
+
+        def act(self, app: dict[str, Any], action: Any, ctx: HostCtx) -> Any:
+            app["last"] = action
+            return action
+
+    class _IdentityTest(Test[None, Any]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="identity", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"app": _EchoHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[Any]]:
+            return [Choice.exact("a")]
+
+        def act(self, w: World[None], action: Any) -> None:
+            if action == {"op": "act_a"}:
+                assert False, "act a"
+            if action == {"op": "act_b"}:
+                assert False, "act b"
+            w.send("app", action)
+
+        def reply(self, w: World[None], sent: Sent, reply: JsonValue) -> None:
+            if isinstance(reply, dict):
+                assert reply.get("op") != "debit", "underflow"
+                assert reply.get("op") != "credit", "overflow"
+            elif isinstance(reply, int):
+                assert reply != 1, "free order"
+                assert reply != 2, "negative stock"
+
+        def check(self, w: World[None]) -> None:
+            last = w.app("app")["last"]
+            assert last != "chk_a", "rule one"
+            assert last != "chk_b", "rule two"
+
+    replies = _run_requests(
+        _IdentityTest(),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action={"op": "act_a"})),
+            (3, ActRequest(node="main", now_ns=1_000, action={"op": "act_b"})),
+            (4, ActRequest(node="main", now_ns=1_000, action={"op": "debit"})),
+            (5, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (6, ActRequest(node="main", now_ns=1_000, action={"op": "credit"})),
+            (7, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (8, ActRequest(node="main", now_ns=1_000, action=1)),
+            (9, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (10, ActRequest(node="main", now_ns=1_000, action=2)),
+            (11, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (12, ActRequest(node="main", now_ns=1_000, action="chk_a")),
+            (13, CheckRequest(now_ns=1_000, calls=[])),
+            (14, ActRequest(node="main", now_ns=1_000, action="chk_b")),
+            (15, CheckRequest(now_ns=1_000, calls=[])),
+            (16, CloseRequest()),
+        ],
+    )
+    names = [
+        replies[1].failure.name,  # type: ignore[union-attr]
+        replies[2].failure.name,  # type: ignore[union-attr]
+        replies[4].failure.name,  # type: ignore[union-attr]
+        replies[6].failure.name,  # type: ignore[union-attr]
+        replies[8].failure.name,  # type: ignore[union-attr]
+        replies[10].failure.name,  # type: ignore[union-attr]
+        replies[12].failure.name,  # type: ignore[union-attr]
+        replies[14].failure.name,  # type: ignore[union-attr]
+    ]
+    # Every distinct assertion site has a distinct non-"assert" name without absolute paths.
+    assert len(set(names)) == len(names), f"colliding assertion names: {names}"
+    for name in names:
+        assert name is not None
+        assert name != "assert"
+        assert "/" not in name and "\\" not in name
+        assert "test_serve.py:" in name
+    assert names[0].startswith("act_a:test_serve.py:")
+    assert names[1].startswith("act_b:test_serve.py:")
+    assert names[2].startswith("debit:test_serve.py:")
+    assert names[3].startswith("credit:test_serve.py:")
+    assert names[4].startswith("app:test_serve.py:")
+    assert names[5].startswith("app:test_serve.py:")
+    assert names[6].startswith("check:test_serve.py:")
+    assert names[7].startswith("check:test_serve.py:")
+
+
+def test_plain_assertion_shrink_preserves_distinct_symptom_e2e(tmp_path: Path) -> None:
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        pytest.skip("tear CLI binary not available (set TEAR_BIN to enable)")
+
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    script = tmp_path / "identity_host.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            from tear_host import Choice, Host, Test, TestInfo, g, serve_tests
+
+
+            class Billing(Host):
+                def open(self, ctx):
+                    return {}
+
+                def act(self, app, qty, ctx):
+                    return {
+                        "price": 0 if ctx.bug and qty == 1 else 2 * qty,
+                        "stock": -1 if ctx.bug and qty > 1 else 10 - qty,
+                    }
+
+
+            class Checkout(Test):
+                def info(self):
+                    return TestInfo(id="checkout", hosts=[], bug="both", max_steps=1)
+
+                def hosts(self):
+                    return {"billing": Billing()}
+
+                def choices(self, w):
+                    return [Choice.generated("buy", g.int(1, 9))]
+
+                def act(self, w, action):
+                    w.send("billing", action)
+
+                def reply(self, w, sent, reply):
+                    assert reply["price"] > 0, "free order"
+                    assert reply["stock"] >= 0, "negative stock"
+
+
+            serve_tests(Checkout())
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(src_dir)
+    )
+    host_cmd = f"{sys.executable} {script}"
+    res = subprocess.run(
+        [
+            str(tear_bin),
+            "test",
+            "--host",
+            host_cmd,
+            "--seed",
+            "42",
+            "--plant-bug",
+            "--runs",
+            "12",
+            "--keep-going",
+            "--json",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1, f"unexpected output: {res.stdout}\n{res.stderr}"
+    report = json.loads(res.stdout)
+    operators = {f["origin"]["operator"] for f in report["failures"]}
+    assert len(operators) == 2, f"expected 2 distinct failure identities, got {operators}"
+
+
+def test_buffered_stdout_flushed_per_trial_and_twice_identical_e2e(tmp_path: Path) -> None:
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        pytest.skip("tear CLI binary not available (set TEAR_BIN to enable)")
+
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    script = tmp_path / "stdout_flush_host.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import sys
+            from tear_host import Choice, Host, Test, TestInfo, serve_tests
+
+
+            class LoudHost(Host):
+                def open(self, ctx):
+                    return {}
+
+                def act(self, app, action, ctx):
+                    print("stdout marker: " + ("x" * 5000))
+                    print("stderr marker", file=sys.stderr)
+                    raise ValueError("order failed")
+
+
+            class LoudTest(Test):
+                def info(self):
+                    return TestInfo(id="loud", hosts=[], max_steps=1)
+
+                def hosts(self):
+                    return {"svc": LoudHost()}
+
+                def choices(self, w):
+                    return [Choice.exact("go")]
+
+                def act(self, w, action):
+                    w.send("svc", action)
+
+
+            serve_tests(LoudTest())
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(src_dir)
+    )
+    host_cmd = f"{sys.executable} {script}"
+    first = subprocess.run(
+        [str(tear_bin), "test", "--host", host_cmd, "--seed", "42", "--runs", "1", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert first.returncode == 1
+    first_report = json.loads(first.stdout)
+    msg = first_report["failure"]["kind"]["message"]
+    assert "stdout marker:" in msg, f"stdout missing from trial failure: {msg}"
+    assert "stderr marker" in msg
+    token = first_report["failure"]["replayToken"]
+
+    twice = subprocess.run(
+        [
+            str(tear_bin),
+            "test",
+            "--host",
+            host_cmd,
+            "--test",
+            "loud",
+            "--replay",
+            token,
+            "--twice",
+            "--json",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert twice.returncode == 1, f"twice failed: {twice.stdout}\n{twice.stderr}"
+    twice_report = json.loads(twice.stdout)
+    assert twice_report["identical"] is True, f"diverged across replays: {twice_report}"
+
+
+def test_check_and_choices_cannot_mutate_trial_state() -> None:
+    class _StubHost(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 0
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            return action
+
+    class _MutateInCheckTest(Test[list[int], str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="mut-check", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"h": _StubHost()}
+
+        def state(self) -> list[int]:
+            return [2, 1]
+
+        def choices(self, w: World[list[int]]) -> list[Choice[str]]:
+            return [Choice.exact("x")]
+
+        def act(self, w: World[list[int]], action: str) -> None:
+            w.send("h", action)
+
+        def check(self, w: World[list[int]]) -> None:
+            w.state = sorted(w.state)
+
+    class _MutateInChoicesTest(_MutateInCheckTest):
+        def info(self) -> TestInfo:
+            return TestInfo(id="mut-choices", hosts=[])
+
+        def check(self, w: World[list[int]]) -> None:
+            return None
+
+        def choices(self, w: World[list[int]]) -> list[Choice[str]]:
+            w.state = [99]
+            return [Choice.exact("x")]
+
+    r_check = _run_requests(_MutateInCheckTest(), [(1, _open_req())])
+    assert r_check[0].ok is False and r_check[0].error is not None
+    assert r_check[0].error.kind is ErrorKind.DEFECT
+    assert "check is read-only" in r_check[0].error.message
+
+    r_choices = _run_requests(
+        _MutateInChoicesTest(),
+        [(1, _open_req()), (2, ChoicesRequest(now_ns=1_000, calls=[])), (3, CloseRequest())],
+    )
+    assert r_choices[0].ok is True
+    assert r_choices[1].ok is False and r_choices[1].error is not None
+    assert r_choices[1].error.kind is ErrorKind.DEFECT
+    assert "choices is read-only" in r_choices[1].error.message
+    assert r_choices[1].state == [2, 1]
+
+
+def test_next_timer_ns_exception_returns_defect_and_preserves_prior_failure() -> None:
+    class _TimerHost(Host[dict[str, bool], str, str, None]):
+        def open(self, ctx: HostCtx) -> dict[str, bool]:
+            return {"boom": ctx.bug == "open-timer"}
+
+        def act(self, app: dict[str, bool], action: str, ctx: HostCtx) -> str:
+            if action in ("timer-ok", "timer-assert"):
+                app["boom"] = True
+            return action
+
+        def next_timer_ns(self, app: dict[str, bool]) -> int | None:
+            if app["boom"]:
+                app["boom"] = False
+                raise RuntimeError("timer read failed")
+            return None
+
+    class _TimerTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="timer-err", hosts=[], bug="open-timer")
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"h": _TimerHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("timer-ok")]
+
+        def act(self, w: World[None], action: str) -> None:
+            if action == "timer-assert":
+                w.app("h")["boom"] = True
+                expect_eq("bad-reply", 2, 1)
+            w.send("h", action)
+
+    replies = _run_requests(
+        _TimerTest(),
+        [
+            # Failing next_timer_ns on open -> defect reply, host stays alive
+            (1, _open_req(bug="open-timer")),
+            # Clean open succeeds
+            (2, _open_req()),
+            # Failing next_timer_ns after ok act -> defect reply
+            (3, ActRequest(node="main", now_ns=1_000, action="timer-ok")),
+            # Failing next_timer_ns after assertion failure -> preserves assertion failure!
+            (4, ActRequest(node="main", now_ns=2_000, action="timer-assert")),
+            (5, CloseRequest()),
+        ],
+    )
+    assert replies[0].ok is False and replies[0].error is not None
+    assert replies[0].error.kind is ErrorKind.DEFECT
+    assert "timer read failed" in replies[0].error.message
+    assert replies[1].ok is True
+    assert replies[2].ok is False and replies[2].error is not None
+    assert replies[2].error.kind is ErrorKind.DEFECT
+    assert "timer read failed" in replies[2].error.message
+    assert replies[3].ok is False and replies[3].error is not None
+    assert replies[3].error.kind is ErrorKind.ASSERT
+    assert replies[3].failure is not None
+    assert replies[3].failure.name == "bad-reply"
+    assert replies[4].ok is True
+
+
+def test_close_failure_and_assertion_reported_while_closing_remaining_hosts() -> None:
+    closed: list[str] = []
+
+    class _FirstHost(Host[int, str, str, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 1
+
+        def act(self, app: int, action: str, ctx: HostCtx) -> str:
+            return "ok"
+
+        def close(self, app: int, ctx: HostCtx) -> None:
+            closed.append("first")
+
+    class _FailingCloseHost(Host[str | None, str, str, None]):
+        def open(self, ctx: HostCtx) -> str | None:
+            return ctx.bug
+
+        def act(self, app: str | None, action: str, ctx: HostCtx) -> str:
+            return "ok"
+
+        def close(self, app: str | None, ctx: HostCtx) -> None:
+            closed.append("second")
+            if app == "assert-close":
+                expect_eq("queue-empty", 1, 0)
+            if app == "error-close":
+                raise RuntimeError("commit failed")
+
+    class _CloseFailTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="close-fail", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"first": _FirstHost(), "second": _FailingCloseHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("go")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("first", action)
+
+    replies = _run_requests(
+        _CloseFailTest(),
+        [
+            (1, _open_req(bug="assert-close")),
+            (2, CloseRequest()),
+            (3, _open_req(bug="error-close")),
+            (4, CloseRequest()),
+            (5, _open_req(bug=None)),
+            (6, CloseRequest()),
+        ],
+    )
+    assert replies[0].ok is True
+    assert replies[1].ok is False and replies[1].error is not None
+    assert replies[1].error.kind is ErrorKind.ASSERT
+    assert replies[1].failure is not None and replies[1].failure.name == "queue-empty"
+
+    assert replies[2].ok is True
+    assert replies[3].ok is False and replies[3].error is not None
+    assert replies[3].error.kind is ErrorKind.DEFECT
+    assert "commit failed" in replies[3].error.message
+
+    assert replies[4].ok is True and replies[5].ok is True
+    # Both hosts closed on every trial despite the second host failing close!
+    assert closed == ["second", "first", "second", "first", "second", "first"]
+
+
+def test_app_mutating_action_does_not_mutate_sent_action() -> None:
+    class _MutatingHost(Host[int, dict[str, Any], int, None]):
+        def open(self, ctx: HostCtx) -> int:
+            return 0
+
+        def act(self, app: int, action: dict[str, Any], ctx: HostCtx) -> int:
+            action["qty"] = 999
+            action["nested"]["k"] = "mutated"
+            return 999
+
+    class _MutatingTest(Test[None, dict[str, Any]]):
+        def __init__(self) -> None:
+            self.observed_sent: list[JsonValue] = []
+
+        def info(self) -> TestInfo:
+            return TestInfo(id="mutate-action", hosts=[], concurrency=2)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"app": _MutatingHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[dict[str, Any]]]:
+            return [Choice.exact({"qty": 1, "nested": {"k": "orig"}})]
+
+        def act(self, w: World[None], action: dict[str, Any]) -> None:
+            w.send("app", action)
+
+        def reply(self, w: World[None], sent: Sent, reply: JsonValue) -> None:
+            self.observed_sent.append(sent.action)
+            assert isinstance(sent.action, dict)
+            expect_eq("echo", reply, sent.action["qty"])
+
+    t = _MutatingTest()
+    sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+    replies = _run_requests(
+        t,
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action={"qty": 1, "nested": {"k": "orig"}})),
+            (3, ReplyRequest(node="main", now_ns=1_000, calls=[])),
+            (
+                4,
+                ActRequest(
+                    node="main",
+                    now_ns=2_000,
+                    action={"qty": 2, "nested": {"k": "orig2"}},
+                    schedules=sched2,
+                ),
+            ),
+            (
+                5,
+                ActRequest(
+                    node="main",
+                    now_ns=2_000,
+                    action={"qty": 3, "nested": {"k": "orig3"}},
+                    schedules=sched2,
+                ),
+            ),
+            (6, ReplyRequest(node="main", now_ns=2_000, calls=[])),
+            (7, CloseRequest()),
+        ],
+    )
+    assert replies[2].ok is False and replies[2].failure is not None
+    assert replies[2].failure.expected == 1
+    assert replies[2].failure.observed == 999
+    assert replies[5].ok is False and replies[5].failure is not None
+    assert replies[5].failure.expected == 2
+    assert replies[5].failure.observed == 999
+    assert t.observed_sent == [
+        {"qty": 1, "nested": {"k": "orig"}},
+        {"qty": 2, "nested": {"k": "orig2"}},
+    ]
+
+
+def test_test_failure_and_known_bug_in_settle_preserve_assert_kind() -> None:
+    class _SettleAssertHost(Host[str | None, str, str, None]):
+        def open(self, ctx: HostCtx) -> str | None:
+            return ctx.bug
+
+        def act(self, app: str | None, action: str, ctx: HostCtx) -> str:
+            return action
+
+        def settle(self, app: str | None, ctx: HostCtx) -> None:
+            if app == "assert":
+                expect_eq("settle-inv", 1, 2)
+            if app == "known":
+                known_bug("stale", issue="BUG-42")
+
+    class _SettleAssertTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="settle-assert", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"h": _SettleAssertHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("x")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("h", action)
+
+    r_assert = _run_requests(_SettleAssertTest(), [(1, _open_req(bug="assert"))])
+    assert r_assert[0].ok is False and r_assert[0].error is not None
+    assert r_assert[0].error.kind is ErrorKind.ASSERT
+    assert r_assert[0].failure is not None and r_assert[0].failure.name == "settle-inv"
+
+    r_known = _run_requests(_SettleAssertTest(), [(1, _open_req(bug="known"))])
+    assert r_known[0].ok is False and r_known[0].error is not None
+    assert r_known[0].error.kind is ErrorKind.ASSERT
+    assert r_known[0].failure is not None
+    assert r_known[0].failure.name == "stale"
+    assert r_known[0].failure.known_bug is True
+    assert r_known[0].failure.issue == "BUG-42"
+
+
+def test_deliver_turn_rejected_as_protocol_error_on_single_node_host() -> None:
+    replies = _run_requests(
+        _CounterTest(),
+        [
+            (1, _open_req()),
+            (2, TurnRequest(node="main", now_ns=2_000, deliver={"kind": "end"})),
+            (3, TurnRequest(node="main", now_ns=3_000, timers=True)),
+            (4, CloseRequest()),
+        ],
+    )
+    assert replies[0].ok is True
+    assert replies[1].ok is False and replies[1].error is not None
+    assert replies[1].error.kind is ErrorKind.PROTOCOL
+    assert "deliver" in replies[1].error.message
+    assert replies[2].ok is True
+    assert replies[3].ok is True

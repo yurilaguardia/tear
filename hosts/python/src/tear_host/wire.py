@@ -2640,10 +2640,10 @@ def extract_reply_id(line: bytes | str) -> int | None:
     except UnicodeDecodeError:
         return None
 
-    dup_id = False
+    class _DupIdDict(dict[str, Any]):
+        pass
 
     def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        nonlocal dup_id
         id_count = 0
         out: dict[str, Any] = {}
         for k, v in pairs:
@@ -2651,7 +2651,7 @@ def extract_reply_id(line: bytes | str) -> int | None:
                 id_count += 1
             out[k] = v
         if id_count > 1:
-            dup_id = True
+            return _DupIdDict(out)
         return out
 
     try:
@@ -2659,7 +2659,7 @@ def extract_reply_id(line: bytes | str) -> int | None:
     except Exception:
         return None
 
-    if dup_id or not isinstance(parsed, dict) or "id" not in parsed:
+    if isinstance(parsed, _DupIdDict) or not isinstance(parsed, dict) or "id" not in parsed:
         return None
     val = parsed["id"]
     if isinstance(val, bool) or not isinstance(val, int):

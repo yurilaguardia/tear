@@ -473,8 +473,9 @@ def normalize_app_json(
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
+        ival = int(value)
         try:
-            as_float = float(value)
+            as_float = float(ival)
         except OverflowError as exc:
             raise JsonCodecError(
                 f"{_path}: non-finite number is not valid protocol JSON"
@@ -483,18 +484,20 @@ def normalize_app_json(
             raise JsonCodecError(
                 f"{_path}: non-finite number is not valid protocol JSON"
             )
-        return value
+        return ival
     if isinstance(value, float):
-        if not math.isfinite(value):
+        fval = float(value)
+        if not math.isfinite(fval):
             raise JsonCodecError(
                 f"{_path}: non-finite number is not valid protocol JSON"
             )
-        if value == 0.0:
+        if fval == 0.0:
             return 0.0
-        return value
+        return fval
     if isinstance(value, str):
-        _check_no_surrogates(value, f"JSON string at {_path}")
-        return value
+        sval = value if type(value) is str else str.__str__(value)
+        _check_no_surrogates(sval, f"JSON string at {_path}")
+        return sval
     if isinstance(value, (list, tuple)):
         next_depth = _depth + 1
         if next_depth > max_depth:
@@ -515,13 +518,14 @@ def normalize_app_json(
                 raise JsonCodecError(
                     f"{_path}: JSON object key must be a string, got {type(key).__name__}"
                 )
-            _check_no_surrogates(key, f"JSON object key at {_path}")
-            key_path = f"{_path}.{key}"
-            if key == "__proto__":
+            plain_key = key if type(key) is str else str.__str__(key)
+            _check_no_surrogates(plain_key, f"JSON object key at {_path}")
+            key_path = f"{_path}.{plain_key}"
+            if plain_key == "__proto__":
                 raise JsonCodecError(
                     f"{key_path}: '__proto__' key is forbidden in protocol values"
                 )
-            out[key] = normalize_app_json(
+            out[plain_key] = normalize_app_json(
                 item, max_depth=max_depth, _path=key_path, _depth=next_depth
             )
         return out
@@ -558,8 +562,9 @@ def _encode_value(value: Any, max_depth: int, path: str, depth: int, out: list[s
         out.append("true" if value else "false")
         return
     if isinstance(value, int):
+        ival = int(value)
         try:
-            as_float = float(value)
+            as_float = float(ival)
         except OverflowError as exc:
             raise JsonCodecError(
                 f"{path}: non-finite number is not valid protocol JSON"
@@ -568,21 +573,23 @@ def _encode_value(value: Any, max_depth: int, path: str, depth: int, out: list[s
             raise JsonCodecError(
                 f"{path}: non-finite number is not valid protocol JSON"
             )
-        out.append(str(value))
+        out.append(str(ival))
         return
     if isinstance(value, float):
-        if not math.isfinite(value):
+        fval = float(value)
+        if not math.isfinite(fval):
             raise JsonCodecError(
                 f"{path}: non-finite number is not valid protocol JSON"
             )
-        if _is_negative_zero(value):
+        if _is_negative_zero(fval):
             raise JsonCodecError(
                 f"{path}: negative zero (-0) is not preserved across JSON"
             )
-        out.append(repr(value))
+        out.append(repr(fval))
         return
     if isinstance(value, str):
-        out.append(_encode_string(value, path))
+        sval = value if type(value) is str else str.__str__(value)
+        out.append(_encode_string(sval, path))
         return
     if isinstance(value, list):
         next_depth = depth + 1
@@ -606,15 +613,16 @@ def _encode_value(value: Any, max_depth: int, path: str, depth: int, out: list[s
                 raise JsonCodecError(
                     f"{path}: JSON object key must be a string, got {type(key).__name__}"
                 )
-            key_path = f"{path}.{key}"
-            if key == "__proto__":
+            plain_key = key if type(key) is str else str.__str__(key)
+            key_path = f"{path}.{plain_key}"
+            if plain_key == "__proto__":
                 raise JsonCodecError(
                     f"{key_path}: '__proto__' key is forbidden in protocol values"
                 )
             if not first:
                 out.append(",")
             first = False
-            out.append(_encode_string(key, key_path))
+            out.append(_encode_string(plain_key, key_path))
             out.append(":")
             _encode_value(item, max_depth, key_path, next_depth, out)
         out.append("}")

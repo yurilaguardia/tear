@@ -342,3 +342,44 @@ def test_decimal_u64_parse_and_format() -> None:
     for bad_val in [-1, U64_MAX + 1, True, False, 1.0, "1"]:
         with pytest.raises(JsonCodecError):
             format_decimal_u64(bad_val, "nowNs")  # type: ignore[arg-type]
+
+
+def test_numeric_and_str_enum_subclasses_encode_and_normalize() -> None:
+    from enum import Enum, IntEnum
+
+    class Code(int, Enum):
+        OK = 200
+
+    class Status(IntEnum):
+        CREATED = 201
+
+    class Rate(float, Enum):
+        FULL = 1.0
+        NEG_ZERO = -0.0
+
+    class Tag(str, Enum):
+        ALPHA = "alpha"
+
+    assert encode_json(Code.OK) == "200"
+    assert encode_json(Status.CREATED) == "201"
+    assert encode_json(Rate.FULL) == "1.0"
+    assert encode_json(Tag.ALPHA) == '"alpha"'
+    assert encode_json({Tag.ALPHA: [Code.OK, Rate.FULL]}) == '{"alpha":[200,1.0]}'
+
+    norm = normalize_app_json(
+        {
+            Tag.ALPHA: [Code.OK, Status.CREATED, Rate.FULL, Rate.NEG_ZERO, Tag.ALPHA],
+        }
+    )
+    assert isinstance(norm, dict)
+    keys = list(norm.keys())
+    assert keys == ["alpha"] and type(keys[0]) is str
+    items = norm["alpha"]
+    assert isinstance(items, list)
+    assert items == [200, 201, 1.0, 0.0, "alpha"]
+    assert type(items[0]) is int
+    assert type(items[1]) is int
+    assert type(items[2]) is float
+    assert type(items[3]) is float and math.copysign(1.0, items[3]) > 0.0
+    assert type(items[4]) is str
+    assert encode_json(norm) == '{"alpha":[200,201,1.0,0.0,"alpha"]}'
