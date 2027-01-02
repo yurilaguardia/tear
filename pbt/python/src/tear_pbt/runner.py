@@ -77,6 +77,7 @@ _replay_claims: dict[str, tuple[str, str]] = {}
 
 
 def claim_replay_token(token: str, test_id: str, test_file: str | None) -> None:
+    __tracebackhide__ = True
     key = f"{test_id}\0{test_file or ''}"
     with _replay_lock:
         existing = _replay_claims.get(token)
@@ -101,10 +102,12 @@ class TrialContext:
         self.targets: list[tuple[str, float]] = []
 
     def assume(self, condition: bool) -> None:
+        __tracebackhide__ = True
         if not condition:
             raise FilterRejected("Rejected by assume(False)")
 
     def target(self, score: int | float, label: str = "default") -> None:
+        __tracebackhide__ = True
         if (
             isinstance(score, bool)
             or not isinstance(score, (int, float))
@@ -117,6 +120,7 @@ class TrialContext:
         self.targets.append((label, normalized))
 
     def collect(self, tag: str, category: str = "events") -> None:
+        __tracebackhide__ = True
         self.events.append((category, tag))
 
     def fail(
@@ -128,6 +132,7 @@ class TrialContext:
         verdict: str | None = None,
         origin: FailureOrigin | Mapping[str, str] | None = None,
     ) -> NoReturn:
+        __tracebackhide__ = True
         origin_dict: dict[str, str] = {}
         if isinstance(origin, FailureOrigin):
             origin_dict = {
@@ -154,6 +159,7 @@ _AMBIENT_CONTEXT: ContextVar[TrialContext | None] = ContextVar(
 
 
 def _require_ambient_context(fn_name: str) -> TrialContext:
+    __tracebackhide__ = True
     cx = _AMBIENT_CONTEXT.get()
     if cx is None:
         raise UsageError(
@@ -163,14 +169,17 @@ def _require_ambient_context(fn_name: str) -> TrialContext:
 
 
 def assume(condition: bool) -> None:
+    __tracebackhide__ = True
     _require_ambient_context("assume").assume(condition)
 
 
 def target(score: int | float, label: str = "default") -> None:
+    __tracebackhide__ = True
     _require_ambient_context("target").target(score, label)
 
 
 def collect(tag: str, category: str = "events") -> None:
+    __tracebackhide__ = True
     _require_ambient_context("collect").collect(tag, category)
 
 
@@ -182,6 +191,7 @@ def fail(
     verdict: str | None = None,
     origin: FailureOrigin | Mapping[str, str] | None = None,
 ) -> NoReturn:
+    __tracebackhide__ = True
     _require_ambient_context("fail").fail(
         message,
         property=property,
@@ -189,6 +199,70 @@ def fail(
         verdict=verdict,
         origin=origin,
     )
+
+
+def _validate_property_callable(fn: Callable[..., Any]) -> None:
+    __tracebackhide__ = True
+    target_fn: Any = fn
+    while isinstance(target_fn, functools.partial):
+        target_fn = target_fn.func
+    if inspect.iscoroutinefunction(target_fn):
+        raise UsageError(
+            "async def property functions are not supported; tear_pbt runs properties synchronously"
+        )
+    if inspect.isasyncgenfunction(target_fn):
+        raise UsageError(
+            "async generator property functions are not supported; tear_pbt runs properties synchronously"
+        )
+    if inspect.isgeneratorfunction(target_fn):
+        raise UsageError(
+            "generator property functions (containing yield) are not supported; tear_pbt does not iterate generators"
+        )
+    if not inspect.isroutine(target_fn) and not isinstance(target_fn, type):
+        call = getattr(target_fn, "__call__", None)
+        if call is not None:
+            if inspect.iscoroutinefunction(call):
+                raise UsageError(
+                    "async callable properties are not supported; tear_pbt runs properties synchronously"
+                )
+            if inspect.isasyncgenfunction(call):
+                raise UsageError(
+                    "async generator callable properties are not supported; tear_pbt runs properties synchronously"
+                )
+            if inspect.isgeneratorfunction(call):
+                raise UsageError(
+                    "generator callable properties are not supported; tear_pbt does not iterate generators"
+                )
+
+
+def _reject_unrunnable_return(result: Any) -> None:
+    __tracebackhide__ = True
+    if result is None:
+        return
+    if inspect.iscoroutine(result):
+        try:
+            result.close()
+        except Exception:
+            pass
+        raise UsageError(
+            "property returned a coroutine, which tear_pbt cannot await; run async code synchronously inside the property"
+        )
+    if inspect.isgenerator(result):
+        try:
+            result.close()
+        except Exception:
+            pass
+        raise UsageError(
+            "property returned a generator, which tear_pbt does not iterate"
+        )
+    if inspect.isasyncgen(result):
+        raise UsageError(
+            "property returned an async generator, which tear_pbt cannot iterate or await"
+        )
+    if inspect.isawaitable(result):
+        raise UsageError(
+            f"property returned an awaitable ({type(result).__name__}), which tear_pbt cannot await; run async code synchronously inside the property"
+        )
 
 
 def extract_failure_origin(
@@ -398,6 +472,7 @@ class _PropertyDriver:
         )
 
     def run(self) -> RunReport:
+        __tracebackhide__ = True
         with PropertyRun(self._core_cfg) as run:
             while True:
                 need = run.next()
@@ -429,6 +504,7 @@ class _PropertyDriver:
         return max(0, int((time.perf_counter() - self._t0) * 1000))
 
     def _handle_trial(self, run: PropertyRun, case: Any) -> None:
+        __tracebackhide__ = True
         started_ms = self._elapsed_ms()
         src: ChoiceSource | None = None
         if isinstance(case, ExampleTrial):
@@ -453,6 +529,8 @@ class _PropertyDriver:
             except DataTooLarge:
                 self._report_trial(run, src, None, OutcomeTooLarge(), started_ms)
                 return
+            except unittest.SkipTest:
+                raise
             except Exception as exc:
                 if self._drawn_failures > 1:
                     self._report_trial(run, src, None, OutcomeFiltered(), started_ms)
@@ -470,12 +548,15 @@ class _PropertyDriver:
         cx = TrialContext()
         token = _AMBIENT_CONTEXT.set(cx)
         try:
-            self._spec.fn(*call_args)
+            result = self._spec.fn(*call_args)
+            _reject_unrunnable_return(result)
         except FilterRejected:
             outcome: Any = OutcomeRejected()
         except UsageError as exc:
             self._usage_error = exc
             outcome = OutcomeUsage(_error_message(exc))
+        except unittest.SkipTest:
+            raise
         except Exception as exc:
             if src is not None:
                 self._drawn_failures += 1
@@ -501,6 +582,7 @@ class _PropertyDriver:
         outcome: Any,
         started_ms: int,
     ) -> None:
+        __tracebackhide__ = True
         send_tape = src is not None and not (
             src.is_exploring
             and isinstance(outcome, OutcomePassed)
@@ -534,6 +616,7 @@ class _PropertyDriver:
             return args
 
     def _finish(self, result: RunResult) -> RunReport:
+        __tracebackhide__ = True
         coverage = tuple(result.coverage)
         never_hit = tuple(c.label for c in coverage if c.runs == 0)
         report = RunReport(
@@ -739,6 +822,8 @@ class Property:
         _runner_defaults: PropertyOptions | None = None,
         **kwargs: Any,
     ) -> RunReport:
+        __tracebackhide__ = True
+        _validate_property_callable(self._fn)
         call_opts = options if options is not None else _build_options(**kwargs)
         user_opts = merge_options(self._options, call_opts)
         defaults = (
@@ -869,6 +954,7 @@ def _make_decorated_test(
     pos_param_names = tuple(p.name for p in pos_bound_params)
 
     def _build_pinned(meta: _DecoratorMeta) -> list[PinnedExample]:
+        __tracebackhide__ = True
         pinned: list[PinnedExample] = []
         for ex_args, ex_kwargs, is_xfail in meta.examples:
             if kw_names:
@@ -889,6 +975,8 @@ def _make_decorated_test(
 
     @functools.wraps(fn)
     def wrapper(*outer_args: Any, **outer_kwargs: Any) -> None:
+        __tracebackhide__ = True
+        _validate_property_callable(fn)
         meta = _get_or_create_meta(wrapper)
         merged_opts = merge_options(decorator_options, meta.options)
         if meta.covers:
@@ -904,6 +992,7 @@ def _make_decorated_test(
         n_pos = len(pos_gens)
 
         def invoke(*drawn: Any) -> Any:
+            __tracebackhide__ = True
             drawn_pos = drawn[:n_pos]
             drawn_kw = dict(zip(kw_names, drawn[n_pos:]))
             if all_pos_accept_kw:
@@ -952,6 +1041,7 @@ def property(*args: Any, **kw_gens: Gen[Any]) -> Any:
 
 
 def check(*args: Any, **kwargs: Any) -> RunReport:
+    __tracebackhide__ = True
     if not args:
         raise TypeError("check() requires a Property or at least one Gen and a callback")
     if isinstance(args[0], Property):

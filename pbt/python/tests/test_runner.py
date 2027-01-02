@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import gc
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 
 import pytest
 
@@ -39,6 +42,7 @@ from tear_pbt import (
     format_value,
     gen,
     get_profile_config,
+    given,
     parse_max_runs_env,
     parse_max_value_chars,
     parse_seed_string,
@@ -48,6 +52,7 @@ from tear_pbt import (
     resolve_failure_dir,
     resolve_run_config,
     sanitize_test_id,
+    settings,
     target,
     truncate_value_text,
 )
@@ -816,3 +821,122 @@ class TestRunnerBehavior:
         )
         assert isinstance(err_back, PropertyFailureError)
         assert err_back.minimal_args == (42,)
+
+
+class TestUnrunnableProperties:
+    def test_rejects_async_and_generator_functions(self, tmp_path: Path):
+        async def async_fn(x: int) -> None:
+            assert False
+
+        def gen_fn(x: int):
+            yield x
+            assert False
+
+        async def async_gen_fn(x: int):
+            yield x
+            assert False
+
+        class AsyncCallable:
+            async def __call__(self, x: int) -> None:
+                assert False
+
+        partial_async = functools.partial(async_fn)
+
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+
+            for fn in (async_fn, gen_fn, async_gen_fn, AsyncCallable(), partial_async):
+                with pytest.raises(UsageError):
+                    check(gen.int(0, 100), fn, seed=1, max_runs=10, failure_dir=str(tmp_path), env={})
+
+                with pytest.raises(UsageError):
+                    Property([gen.int(0, 100)], fn).check(
+                        seed=1, max_runs=10, failure_dir=str(tmp_path), env={}
+                    )
+
+            for dec in (given, prop):
+                @dec(gen.int(0, 100))
+                @settings(seed=1, max_runs=10, failure_dir=str(tmp_path), env={})
+                async def dec_async(x: int) -> None:
+                    assert False
+
+                @dec(gen.int(0, 100))
+                @settings(seed=1, max_runs=10, failure_dir=str(tmp_path), env={})
+                def dec_gen(x: int):
+                    yield x
+                    assert False
+
+                @dec(gen.int(0, 100))
+                @settings(seed=1, max_runs=10, failure_dir=str(tmp_path), env={})
+                async def dec_async_gen(x: int):
+                    yield x
+                    assert False
+
+                for wrapped in (dec_async, dec_gen, dec_async_gen):
+                    with pytest.raises(UsageError):
+                        wrapped()
+
+            gc.collect()
+
+        runtime_warnings = [w for w in caught_warnings if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == [], [str(w.message) for w in runtime_warnings]
+        assert list(tmp_path.glob("*.jsonl")) == []
+
+    def test_rejects_plain_callables_returning_unrunnable_objects(self, tmp_path: Path):
+        async def make_coro(x: int) -> None:
+            assert False
+
+        async def make_async_gen(x: int):
+            yield x
+
+        class CustomAwaitable:
+            def __await__(self):
+                return iter(())
+
+        factories = [
+            lambda x: make_coro(x),
+            lambda x: CustomAwaitable(),
+            lambda x: (i for i in range(x + 1)),
+            lambda x: make_async_gen(x),
+        ]
+
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+
+            for factory in factories:
+                calls = 0
+
+                def plain_check(x: int):
+                    nonlocal calls
+                    calls += 1
+                    return factory(x)
+
+                with pytest.raises(UsageError):
+                    check(
+                        gen.int(0, 100),
+                        plain_check,
+                        seed=1,
+                        max_runs=10,
+                        failure_dir=str(tmp_path),
+                        env={},
+                    )
+                assert calls == 1
+
+                dec_calls = 0
+
+                @given(gen.int(0, 100))
+                @settings(seed=1, max_runs=10, failure_dir=str(tmp_path), env={})
+                def plain_decorated(x: int):
+                    nonlocal dec_calls
+                    dec_calls += 1
+                    return factory(x)
+
+                with pytest.raises(UsageError):
+                    plain_decorated()
+                assert dec_calls == 1
+
+            gc.collect()
+
+        runtime_warnings = [w for w in caught_warnings if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == [], [str(w.message) for w in runtime_warnings]
+        assert list(tmp_path.glob("*.jsonl")) == []

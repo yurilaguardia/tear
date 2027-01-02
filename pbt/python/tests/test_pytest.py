@@ -208,3 +208,108 @@ def test_example_pbt_python_pytest(tmp_path: Path) -> None:
     out = buggy.stdout + buggy.stderr
     assert "'aaaaaaaaaa'" in out
     assert "42" in out
+
+
+def test_unittest_skip_test_skips_in_pytest(tmp_path: Path) -> None:
+    failure_dir = tmp_path / ".tear-failures"
+    test_file = tmp_path / "test_skip_in_pytest.py"
+    test_file.write_text(
+        "import unittest\n"
+        "from tear_pbt import check, gen, given, settings\n"
+        "\n"
+        "class TestSkipInPytest(unittest.TestCase):\n"
+        "    @given(gen.int(0, 1000))\n"
+        "    @settings(seed=7, max_runs=50)\n"
+        "    def test_given_skip(self, x: int) -> None:\n"
+        "        self.skipTest('skipped via @given')\n"
+        "\n"
+        "    def test_check_skip(self) -> None:\n"
+        "        def body(x: int) -> None:\n"
+        "            self.skipTest('skipped via check')\n"
+        "        check(gen.int(0, 1000), body, seed=7, max_runs=50)\n",
+        encoding="utf-8",
+    )
+    res = _run_pytest_subprocess(
+        [str(test_file.name), "-v"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+    )
+    combined = res.stdout + res.stderr
+    assert res.returncode == 0, combined
+    assert "2 skipped" in combined
+    assert "FAILED" not in combined
+    assert "Verdict: Defect" not in combined
+    assert not (failure_dir.exists() and list(failure_dir.glob("*.jsonl")))
+
+
+def test_pytest_hides_internal_library_frames(tmp_path: Path) -> None:
+    test_file = tmp_path / "test_tb_visibility.py"
+    test_file.write_text(
+        "from tear_pbt import check, gen, given, settings\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "@settings(seed=7, max_runs=50, failure_dir='none')\n"
+        "def test_decorated_fail(x: int) -> None:\n"
+        "    assert x < 10, 'threshold hit'\n"
+        "\n"
+        "def test_imperative_fail() -> None:\n"
+        "    def body(x: int) -> None:\n"
+        "        assert x < 10, 'imperative hit'\n"
+        "    check(gen.int(0, 100), body, seed=7, max_runs=50, failure_dir='none')\n",
+        encoding="utf-8",
+    )
+    res = _run_pytest_subprocess(
+        [str(test_file.name)],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": "none"},
+    )
+    combined = res.stdout + res.stderr
+    assert res.returncode != 0
+    assert "tear_pbt/runner.py" not in combined
+    assert "def wrapper(" not in combined
+    assert "def _finish(" not in combined
+    assert "_PropertyDriver" not in combined
+    assert "def test_decorated_fail" in combined
+    assert "assert x < 10, 'threshold hit'" in combined
+    assert "def test_imperative_fail" in combined
+    assert "assert x < 10, 'imperative hit'" in combined
+    assert "Minimal counterexample:" in combined
+    assert "Replay natively:" in combined
+
+
+def test_pytest_unrunnable_async_and_generator_fail_with_usage_error(tmp_path: Path) -> None:
+    failure_dir = tmp_path / ".tear-failures"
+    test_file = tmp_path / "test_unrunnable_in_pytest.py"
+    test_file.write_text(
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        "@given(gen.int(0, 10))\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "async def test_async_not_silent(x: int) -> None:\n"
+        "    assert False\n"
+        "\n"
+        "@given(gen.int(0, 10))\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "def test_generator_not_silent(x: int):\n"
+        "    yield x\n"
+        "    assert False\n"
+        "\n"
+        "@given(gen.int(0, 10))\n"
+        "@settings(seed=1, max_runs=5)\n"
+        "async def test_async_gen_not_silent(x: int):\n"
+        "    yield x\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+    res = _run_pytest_subprocess(
+        ["-W", "error::RuntimeWarning", str(test_file.name), "-v"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+    )
+    combined = res.stdout + res.stderr
+    assert res.returncode != 0
+    assert "3 failed" in combined
+    assert "PASSED" not in combined
+    assert "UsageError" in combined
+    assert "RuntimeWarning" not in combined
+    assert not (failure_dir.exists() and list(failure_dir.glob("*.jsonl")))

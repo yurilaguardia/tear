@@ -173,6 +173,51 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
             self.assertIn("FAIL: test_roundtrip", buggy.stderr)
             self.assertIn("'aaaaaaaaaa'", buggy.stderr)
 
+    def test_unittest_skip_test_skips_without_shrinking_or_saving(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-skip-") as tmp:
+            tmp_path = Path(tmp)
+            failure_dir = tmp_path / ".tear-failures"
+            test_file = tmp_path / "test_ut_skip.py"
+            test_file.write_text(
+                "import unittest\n"
+                "from tear_pbt import check, gen, given, settings\n"
+                "\n"
+                "given_calls = 0\n"
+                "check_calls = 0\n"
+                "\n"
+                "class TestSkipCase(unittest.TestCase):\n"
+                "    @given(gen.int(0, 1000))\n"
+                "    @settings(seed=7, max_runs=50)\n"
+                "    def test_given_skip(self, x: int) -> None:\n"
+                "        global given_calls\n"
+                "        given_calls += 1\n"
+                "        self.skipTest('not applicable in this env')\n"
+                "\n"
+                "    def test_check_skip(self) -> None:\n"
+                "        def body(x: int) -> None:\n"
+                "            global check_calls\n"
+                "            check_calls += 1\n"
+                "            self.skipTest('check skipped')\n"
+                "        check(gen.int(0, 1000), body, seed=7, max_runs=50)\n"
+                "\n"
+                "    def test_z_no_shrinking_calls(self) -> None:\n"
+                "        self.assertEqual(given_calls, 1)\n"
+                "        self.assertEqual(check_calls, 1)\n",
+                encoding="utf-8",
+            )
+
+            res = self._run_unittest(
+                ["test_ut_skip", "-v"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(failure_dir)},
+            )
+            combined = res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, combined)
+            self.assertIn("OK (skipped=2)", combined)
+            self.assertNotIn("FAIL:", combined)
+            self.assertNotIn("ERROR:", combined)
+            self.assertFalse(failure_dir.exists() and list(failure_dir.glob("*.jsonl")))
+
 
 if __name__ == "__main__":
     unittest.main()
