@@ -50,8 +50,12 @@ struct BudgetState {
 impl Budget {
     /// A budget of `limit` from now; progress prints with `progress`.
     pub fn new(limit: Option<Duration>, progress: bool) -> Self {
+        Self::started_at(Instant::now(), limit, progress)
+    }
+
+    pub fn started_at(started: Instant, limit: Option<Duration>, progress: bool) -> Self {
         Self(Arc::new(BudgetState {
-            started: Instant::now(),
+            started,
             limit,
             progress,
             label: None,

@@ -194,6 +194,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     }
     let (mut opts, positionals) = Opts::parse(args)?;
     opts.progress = time_budget::progress_wanted(opts.progress, flags.json);
+    let budget_started = Instant::now();
     let mut selection = test_targets::split_args(&positionals)?;
     selection.tests.extend(opts.tests.iter().cloned());
     let mut targets = selection.targets;
@@ -210,7 +211,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     // are the targeted single-test ones: refuse them before binding, not silently ignore them.
     if targets.is_empty() && opts.listen.is_some() {
         check_mode_flags(&opts, false)?;
-        let budget = Budget::new(opts.time, opts.progress);
+        let budget = Budget::started_at(budget_started, opts.time, opts.progress);
         return run_dialed_in(&selection.tests, &opts, &budget);
     }
     if targets.is_empty() {
@@ -226,7 +227,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             "--listen takes one host; a system's hosts are started by tear",
         ));
     }
-    let (plans, skipped) = plans_for(&targets, &selection.tests, &opts)?;
+    let (plans, skipped, py_setup_elapsed) = plans_for(&targets, &selection.tests, &opts)?;
     if plans.is_empty() {
         if let Some(first) = skipped.first() {
             return Err(CliError::new(format!("{}: {}", first.target, first.reason)));
@@ -271,7 +272,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             _ => None,
         })
         .collect();
-    let budget = Budget::new(opts.time, opts.progress);
+    let budget = Budget::started_at(budget_started + py_setup_elapsed, opts.time, opts.progress);
     let started = Instant::now();
     if plans.len() == 1 {
         let plan = &plans[0];
@@ -780,10 +781,11 @@ fn plans_for(
     targets: &[Target],
     filters: &[String],
     opts: &Opts,
-) -> CliResult<(Vec<Plan>, Vec<SkippedTarget>)> {
+) -> CliResult<(Vec<Plan>, Vec<SkippedTarget>, Duration)> {
     let mut plans = Vec::new();
     let mut skipped = Vec::new();
     let mut discovered_py = Vec::new();
+    let mut py_setup_elapsed = Duration::ZERO;
     let mut resolver = MbtCliResolver::new(&opts.conditions);
     for target in targets {
         match target {
@@ -884,6 +886,7 @@ fn plans_for(
                     }),
                 }
             }
+            py_setup_elapsed = py_setup.elapsed;
         }
     }
     if !filters.is_empty() {
@@ -896,7 +899,7 @@ fn plans_for(
             }
         }
     }
-    Ok((plans, skipped))
+    Ok((plans, skipped, py_setup_elapsed))
 }
 
 fn load_python_plans(

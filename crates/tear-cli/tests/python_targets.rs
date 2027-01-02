@@ -1389,3 +1389,155 @@ fn recheck_e_deep_symlink_does_not_hide_shorter_rust_crate() {
     );
     assert_eq!(only["testId"], "rust-counter");
 }
+
+#[test]
+fn recheck_a_broken_install_old_python_empty_dir_and_local_module() {
+    let (bin, tmp) = (tear_bin(), tempfile::tempdir().unwrap());
+    let (broken_venv, no_pkg, ok_venv) = (
+        tmp.path().join("broken-venv"),
+        tmp.path().join("no-pkg"),
+        tmp.path().join("ok-venv"),
+    );
+    create_venv(&broken_venv, false);
+    create_venv(&no_pkg, false);
+    create_venv(&ok_venv, true);
+
+    // 1. Installed tear_host whose __init__.py raises ImportError -> skipped, TS passes.
+    let q = "import sysconfig; print(sysconfig.get_path('purelib'))";
+    let site = Command::new(broken_venv.join("bin/python3"))
+        .args(["-c", q])
+        .output()
+        .unwrap();
+    let site_pkg = PathBuf::from(String::from_utf8_lossy(&site.stdout).trim()).join("tear_host");
+    std::fs::create_dir_all(&site_pkg).unwrap();
+    std::fs::write(
+        site_pkg.join("__init__.py"),
+        "raise ImportError('broken wheel install')\n",
+    )
+    .unwrap();
+
+    let p1 = Project::new();
+    p1.install("counter.tear.ts", fixtures::COUNTER);
+    p1.install("tests/check.tear.py", PY_COUNTER);
+    let rep1 = run_json(
+        &bin,
+        p1.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", broken_venv.as_os_str())],
+        0,
+    );
+    assert_eq!(rep1["testId"], "counter-ts");
+    assert_eq!(rep1["skipped"][0]["target"], "tests/check.tear.py");
+    assert!(rep1["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("broken wheel install"));
+
+    // 2. Incompatible Python version (like Python 3.9 failing to import tear_host on PYTHONPATH) -> skipped.
+    let incompat_dir = tmp.path().join("incompat-py");
+    std::fs::create_dir_all(incompat_dir.join("tear_host")).unwrap();
+    std::fs::write(
+        incompat_dir.join("tear_host/__init__.py"),
+        "raise TypeError(\"unsupported operand type(s) for |: 'type' and 'NoneType'\")\n",
+    )
+    .unwrap();
+    let rep2 = run_json(
+        &bin,
+        p1.path(),
+        &["test", "--runs", "1"],
+        &[
+            ("VIRTUAL_ENV", no_pkg.as_os_str()),
+            ("PYTHONPATH", incompat_dir.as_os_str()),
+        ],
+        0,
+    );
+    assert_eq!(rep2["testId"], "counter-ts");
+    assert_eq!(rep2["skipped"][0]["target"], "tests/check.tear.py");
+    assert!(rep2["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("TypeError"));
+
+    // 3. tear_host not installed + empty folder tests/tear_host/ beside test -> skipped.
+    let p3 = Project::new();
+    p3.install("counter.tear.ts", fixtures::COUNTER);
+    p3.install("tests/check.tear.py", PY_COUNTER);
+    std::fs::create_dir_all(p3.path().join("tests/tear_host")).unwrap();
+    let rep3 = run_json(
+        &bin,
+        p3.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", no_pkg.as_os_str())],
+        0,
+    );
+    assert_eq!(rep3["testId"], "counter-ts");
+    assert_eq!(rep3["skipped"][0]["target"], "tests/check.tear.py");
+    assert!(rep3["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("serve_tests"));
+
+    // 4a. Broken tear_host.py beside the test file -> error (exit 3), not skipped.
+    let p4a = Project::new();
+    p4a.install("counter.tear.ts", fixtures::COUNTER);
+    p4a.install("tests/check.tear.py", PY_COUNTER);
+    p4a.install(
+        "tests/tear_host.py",
+        "raise RuntimeError('local tear_host broke')\n",
+    );
+    let out4a = run(
+        &bin,
+        p4a.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", ok_venv.as_os_str())],
+    );
+    assert_eq!(out4a.status.code(), Some(3), "{}", said(&out4a));
+    assert!(said(&out4a).contains("local tear_host broke"));
+
+    // 4b. Shadowing logging.py beside the test file -> error (exit 3), not skipped.
+    let p4b = Project::new();
+    p4b.install("counter.tear.ts", fixtures::COUNTER);
+    p4b.install("tests/check.tear.py", PY_COUNTER);
+    p4b.install("tests/logging.py", "pass\n");
+    let out4b = run(
+        &bin,
+        p4b.path(),
+        &["test", "--runs", "1"],
+        &[("VIRTUAL_ENV", ok_venv.as_os_str())],
+    );
+    assert_eq!(out4b.status.code(), Some(3), "{}", said(&out4b));
+    assert!(said(&out4b).contains("logging"));
+}
+
+#[test]
+fn recheck_b_non_python_planning_still_counts_toward_time_budget() {
+    let (p, bin, src) = (Project::new(), tear_bin(), py_src());
+    p.install("counter.tear.py", PY_COUNTER);
+    let marker = p.path().join("described");
+    let host_script = p.path().join("slow_host.sh");
+    let sleep_bin =
+        String::from_utf8(Command::new("which").arg("sleep").output().unwrap().stdout).unwrap();
+    // Sleep 1.2s only on the first invocation (describe inside plans_for), then run fast on trials.
+    std::fs::write(
+        &host_script,
+        format!(
+            "#!/bin/sh\nif [ ! -f {:?} ]; then : > {:?}; {} 1.2; fi\nexec python3 counter.tear.py\n",
+            marker,
+            marker,
+            sleep_bin.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&host_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host_cmd = host_script.to_str().unwrap();
+    let rep = run_json(
+        &bin,
+        p.path(),
+        &["test", "--host", host_cmd, "--time", "1s", "--runs", "5"],
+        &[("PYTHONPATH", src.as_os_str())],
+        2,
+    );
+    assert_eq!(rep["status"], "unknown");
+    assert_eq!(rep["runs"], 0);
+    assert_eq!(rep["timeBudgetReached"], true);
+}

@@ -14,9 +14,7 @@ const PY_NAMES: &[&str] = if cfg!(windows) {
     &["python3", "python"]
 };
 
-const SETUP_CHECK: &str = "import sys; p=sys.path[:1]==['']; p and sys.path.pop(0); \
-    import importlib.util; p and sys.path.insert(0,sys.argv[1]); \
-    importlib.util.find_spec('tear_host') or (_ for _ in ()).throw(ModuleNotFoundError(\"No module named 'tear_host'\"))";
+const SETUP_CHECK: &str = "import sys; p=sys.path[:1]==['']; p and sys.path.pop(0); import os\nd=os.path.abspath(sys.argv[1]); p and sys.path.insert(0,d); pre=d if d.endswith(os.sep) else d+os.sep\ntry:\n from tear_host import serve_tests\nexcept BaseException as e:\n fs=[getattr(m,'__file__',None) for m in sys.modules.values()]+[getattr(e,'filename',None)]\n tb=e.__traceback__\n while tb: fs.append(tb.tb_frame.f_code.co_filename); tb=tb.tb_next\n if any(isinstance(f,str) and not f.startswith('<') and os.path.abspath(f).startswith(pre) for f in fs): sys.exit(0)\n raise";
 
 pub fn is_python_test_os_name(name: &OsStr) -> bool {
     if let Some(s) = name.to_str() {
@@ -66,6 +64,7 @@ fn display_python_path_in(path: &Path, cwd: Option<&Path>) -> String {
 pub struct PythonSetupCache {
     fatal: Option<String>,
     by_dir: HashMap<PathBuf, Result<PathBuf, String>>,
+    pub elapsed: Duration,
 }
 
 impl PythonSetupCache {
@@ -73,10 +72,8 @@ impl PythonSetupCache {
         if let Some(err) = &self.fatal {
             return Err(err.clone());
         }
-        let resolved = std::fs::canonicalize(script)
-            .or_else(|_| std::path::absolute(script))
-            .unwrap_or_else(|_| script.to_path_buf());
-        let dir = resolved.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let p = std::fs::canonicalize(script).unwrap_or_else(|_| script.to_path_buf());
+        let dir = p.parent().unwrap_or(Path::new(".")).to_path_buf();
         if let Some(cached) = self.by_dir.get(&dir) {
             return cached.clone();
         }
@@ -84,32 +81,36 @@ impl PythonSetupCache {
             Ok(py) => py,
             Err(e) => return self.set_fatal(e.message),
         };
-        let (py_disp, timeout) = (py.display().to_string(), default_call_timeout());
+        let (pd, to) = (py.display().to_string(), default_call_timeout());
         let args = [OsStr::new("-c"), OsStr::new(SETUP_CHECK), dir.as_os_str()];
-        let out = match crate::doctor::run_with_timeout(&py, &args, timeout) {
+        let t = std::time::Instant::now();
+        let run = crate::doctor::run_with_timeout(&py, &args, to);
+        self.elapsed += t.elapsed();
+        let out = match run {
             Ok(Some(out)) => out,
             Ok(None) => {
-                let t = format_setup_timeout(timeout);
                 return self.set_fatal(format!(
-                    "Python ({py_disp}) setup check timed out after {t}"
-                ));
+                    "Python ({pd}) setup check timed out after {}",
+                    format_setup_timeout(to)
+                ))
             }
-            Err(e) => return self.set_fatal(format!("can't run Python ({py_disp}): {e}")),
+            Err(e) => return self.set_fatal(format!("can't run Python ({pd}): {e}")),
         };
         let res = if out.status.success() {
             Ok(py)
         } else {
             let err = String::from_utf8_lossy(&out.stderr);
             let out_s = String::from_utf8_lossy(&out.stdout);
-            let d = Some(err.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(out_s.trim());
+            let d = match err.trim() {
+                "" => out_s.trim(),
+                s => s,
+            };
             Err(if is_missing_tear_host(&err) {
                 missing_tear_host_msg(&py)
             } else if d.is_empty() {
-                format!("can't run Python ({py_disp}): exited with {}", out.status)
+                format!("can't run Python ({pd}): exited with {}", out.status)
             } else {
-                format!("can't run Python ({py_disp}): {d}")
+                format!("can't run Python ({pd}): {d}")
             })
         };
         self.by_dir.insert(dir, res.clone());
