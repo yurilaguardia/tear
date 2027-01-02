@@ -116,15 +116,15 @@ One kind of test: it opens the real apps, lists the choices available now, sends
 | Target | What it is | Served by |
 |---|---|---|
 | `*.tear.ts` | A test: one `test({...})` object or several named ones, with local or process hosts | A Bun process running `@anomaly/tear/mbt`'s host role, or one process per process host plus a driver |
-| `*.tear.py` (or any explicit `*.py`) | A Python `tear_host` script calling `serve_tests(...)` | The active virtual environment's Python (`VIRTUAL_ENV`, sibling venv, `python3` / `python` on `PATH`, or `TEAR_PYTHON`) |
+| `*.tear.py` (or any explicit `*.py`) | A Python `tear_host` script calling `serve_tests(...)` | `TEAR_PYTHON`, active `VIRTUAL_ENV`, direct venv `tear`, active `CONDA_PREFIX`, or `python3` / `python` on `PATH` |
 | `*.system.ts` | A deterministic system: several process hosts, links and fake services, one `test({...})` | One process per host, plus a driver process for the test |
 | `*.tear.tsx`, `*.tear.jsx` | A single-file component test: one `browser()` host | A headless browser host, plus a driver |
-| A folder | A directory holding `*.tear.ts`, `*.tear.py`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx` files or Rust `tear-host` crates (searched four levels deep, skipping hidden folders, caches and virtual environments) | Each discovered target's runner, in one command |
-| A Rust crate (its `Cargo.toml` or directory) | A host binary that depends on `tear-host` and serves `Test`s | The crate's own binary, built by tear |
+| A folder | A non-crate directory holding `*.tear.ts`, `*.tear.py`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx` files or Rust `tear-host` crates (searched four folders deep; Python discovery skips hidden folders, caches, virtual environments, and symlinks to non-`*.tear.py` files) | Each discovered target's runner, in one command |
+| A Rust crate (its `Cargo.toml` or directory) | A host binary that depends on `tear-host` and serves `Test`s (a crate directory runs only that crate) | The crate's own binary, built by tear |
 | `--host '<cmd>'` | Any host command that speaks the [host protocol](/tear-docs/reference/host-protocol/) | That command |
 | `--listen <PATH\|HOST:PORT>` | A host started elsewhere (a simulator, a phone, another machine through a tunnel) that dials in | That host |
 
-A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx`, `.py` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds`. When a folder is passed as a target, only files with recognized test names (`*.tear.ts`, `*.tear.py`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx`) and Rust crates depending on `tear-host` are started; ordinary `.py` modules, pytest/unittest files, and virtual environments are skipped.
+A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx`, `.py` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds` (with `--host`, pass a test id ending in `.py` via `--test <ID>`). When a non-crate folder is passed as a target, discovery searches four folders deep for recognized test files (`*.tear.ts`, `*.tear.py`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx`) and Rust `[package]` crates depending on `tear-host`; Python discovery skips ordinary `.py` modules, pytest/unittest files, symlinks whose target is not `*.tear.py`, caches, and virtual environments (`venv`, `pyvenv.cfg`, `conda-meta/`). If a folder or no-target search finds `*.tear.py` files alongside tests in other languages while Python or `tear_host` is missing, the other tests still run and decide the exit code, and tear reports which Python files were skipped and why (also under `"skipped"` in `--json`); naming a Python file directly, or finding only Python tests, still exits 3.
 
 Two forms take a host that dials in, and they differ in where the test comes from:
 
@@ -178,7 +178,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TEAR_PYTHON` | unset | Python interpreter for `*.tear.py` / `.py` targets. When unset, tear uses the active `VIRTUAL_ENV`, a sibling virtual environment next to `tear` (`pyvenv.cfg`), or `python3` / `python` on `PATH`. |
+| `TEAR_PYTHON` | unset | Python interpreter for `*.tear.py` / `.py` targets. When unset, tear uses active `VIRTUAL_ENV`, a direct virtual-environment invocation (`.venv/bin/tear` next to `../pyvenv.cfg`), active `CONDA_PREFIX`, or `python3` / `python` on `PATH`. |
 | `TEAR_CALL_TIMEOUT_MS` | `10000` | How long tear waits for each host reply, in milliseconds, capped at 24 hours. A MySQL host's liveness bound defaults to half of it. |
 | `TEAR_OPEN_TIMEOUT_MS` | `120000` | How long a freshly started host process gets for its first `open`, its own startup included (an owned `mysqld`'s data-directory copy, start and migrations). Its later opens get 30 seconds while the process stays up, whatever this says; a process tear has to start again gets this time again. |
 | `TEAR_DET` | unset | How much native determinism the processes `tear test` starts get. `0` keeps them on Ring 2 only: no Ring-1 shim (`libtear_det`'s deterministic clock, entropy and `stat`/`readdir` ordering), no ASLR disabling and no Linux namespaces; `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's flags still apply. `1` turns Ring 1 on for processes that default to Ring 2 (`--host` commands, local-host tests and Rust crate hosts). Unset or any other value leaves each process's default: on for a system's non-browser process hosts and for the driver of a system or component, off otherwise. A host with an explicit Ring-2-only setting (`browser()`, including `*.tear.tsx` components) stays on Ring 2 even under `TEAR_DET=1`. `tear det env` and `tear det exec` ignore `TEAR_DET`; workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest` and `@anomaly/tear/bun` always apply Ring 1 through them. See [Native determinism](/tear-docs/start/installation/#native-determinism-ring-1) for what each ring contains. |
@@ -209,7 +209,7 @@ tear test examples/query-cache-ts/gc.tear.ts --runs 200
 
 ### Replay and shrink
 
-A failure prints the command that reproduces it:
+A failure prints the command that reproduces it (when invoked under `uv run tear test ...`, prefix `uv run` again if `tear` is not on `PATH`):
 
 ```text
 FAIL test counter (examples/counter/Cargo.toml) — 0/1 passed, 1 failed (10 steps)

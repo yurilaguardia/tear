@@ -7,7 +7,7 @@ How `tear test` finds and starts Python whole-app tests without `--host`, why fo
 `tear test` distinguishes between an explicit file path and a folder search:
 
 - **Explicit file (`tear test path/to/file.py`):** any `.py` file named on the command line is accepted directly and run as a `tear_host` script.
-- **Folder search (`tear test <folder>` and bare `tear test`):** only files matching `*.tear.py` (excluding hidden names starting with `.`) are discovered and started.
+- **Folder search (`tear test <folder>` and bare `tear test`):** only files matching `*.tear.py` (excluding hidden names starting with `.`) are discovered and started. During folder search, a symlink named `*.tear.py` is followed only when its resolved target file is also named `*.tear.py`, so an alias can never run an ordinary Python script. Non-UTF-8 file paths fail explicitly instead of falling back to lossy conversion.
 
 ### Why `*.tear.py`
 
@@ -23,24 +23,34 @@ How `tear test` finds and starts Python whole-app tests without `--host`, why fo
 
 Because `.` is Python's package separator, a `*.tear.py` file cannot be imported with a plain `import foo.tear` statement. This matches how tear treats `*.tear.ts` and Rust `src/main.rs`: a `*.tear.py` file is a top-level test entrypoint, while reusable application and helper code lives in regular `.py` modules alongside it (Python automatically adds the script's directory to `sys.path[0]`). When an in-process unit test wants to load a `*.tear.py` entrypoint directly, `importlib.util.spec_from_file_location` loads it cleanly.
 
-## 2. Directories skipped during folder discovery
+## 2. Folder discovery, isolation, and missing Python setup
 
-Folder search walks up to four levels deep and discovers TypeScript (`*.tear.ts`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx`), Rust crates (`Cargo.toml` depending on `tear-host`), and Python (`*.tear.py`) targets together. To avoid descending into virtual environments, caches, or vendored trees, discovery skips:
+Python discovery is layered beside tear's existing target selection without changing existing behavior:
 
-- Hidden directories starting with `.` (`.git`, `.venv`, `.tox`, `.nox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.eggs`).
-- Standard non-test trees: `node_modules`, `target`, `fixtures`, `alpha`, `__pycache__`, `venv`, and any `*.egg-info` directory.
-- Any directory containing `pyvenv.cfg` (PEP 405 virtual environments regardless of folder name, such as `env/`, `myenv/`, or `.venv/`) or `conda-meta/` (Conda environments).
+- **Rust crate folders stay Rust-only.** Passing a directory whose `Cargo.toml` depends on `tear-host` runs only that crate, even if the directory also contains TypeScript or Python files.
+- **Bare `tear test` keeps its existing search.** It finds the same TypeScript, system, component, and Rust targets as before with the same skipped directories, and adds `*.tear.py` files beside them (four folders deep).
+- **Generic folder targets (`tear test <folder>`).** A directory that is not a Rust `tear-host` crate is searched four folders deep for TypeScript (`*.tear.ts`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx`), Python (`*.tear.py`), and Rust `[package]` crates depending on `tear-host` (virtual workspaces without `[package]` are skipped). Passing both a folder and a file inside it runs that target once.
+- **Python-only skipped directories.** Python discovery skips hidden directories (`.git`, `.venv`, `.tox`, `.nox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.eggs`), `node_modules`, `target`, `fixtures`, `alpha`, `__pycache__`, `venv`, `*.egg-info`, and any directory containing `pyvenv.cfg` or `conda-meta/` (including when that directory is the search root itself, such as `examples/`). These Python-specific exclusions apply only to Python discovery so existing TypeScript discovery is unchanged.
+- **Missing Python or `tear_host` never stops other tests.** When a folder or bare search finds `*.tear.py` files alongside tests in other languages and Python or `tear_host` is missing, tear skips the discovered Python files, runs the other tests to decide the exit code, and reports the skipped Python files and reasons (both in human output and under `"skipped"` in `--json`). Naming a Python file directly, or searching a folder that has only Python tests, still exits with status 3. A Python test that starts and then fails during import or protocol setup is always an error, never a skip.
 
-## 3. Interpreter selection and working directory
+## 3. Interpreter selection, working directory, and replay paths
 
 `crates/tear-cli/src/python_host.rs` resolves the Python executable in order:
 
 1. `TEAR_PYTHON`, if set and non-empty (explicit override, matching `TEAR_BUN` and `TEAR_NODE`).
 2. Active virtual environment (`VIRTUAL_ENV`): `<VIRTUAL_ENV>/bin/python3`, then `<VIRTUAL_ENV>/bin/python` on Unix (`Scripts/python.exe`, then `Scripts/python3.exe` on Windows). This covers both activated virtual environments and `uv run tear test ...`.
-3. Virtual environment sibling of the running `tear` binary: when `<exe_dir>/../pyvenv.cfg` exists, checks `<exe_dir>/python3` / `python` (Unix) or `python.exe` / `python3.exe` (Windows), so invoking `.venv/bin/tear test ...` without activating the environment still uses that environment's Python.
-4. `PATH`, searching each directory for `python3` then `python` on Unix (`python.exe` then `python3.exe` on Windows).
+3. Direct virtual-environment invocation of `tear`: when the invoked `tear` path (`argv[0]`, resolved via `cwd` or `PATH` **without following symlinks**) sits inside `<venv>/bin/` (or `<venv>/Scripts/` on Windows) next to `../pyvenv.cfg`, tear uses that environment's Python. Not following symlinks ensures invoking `.venv/bin/tear` directly uses `.venv`, while symlink shims installed by `uv tool` or `pipx` in a shared bin directory do not capture the tool's private venv ahead of active `conda` or `pyenv` environments.
+4. Active Conda environment (`CONDA_PREFIX`): `<CONDA_PREFIX>/bin/python3` / `python` on Unix (`<CONDA_PREFIX>/python.exe` / `python3.exe` on Windows).
+5. `PATH`, searching each directory for `python3` then `python` on Unix (`python.exe` then `python3.exe` on Windows), which also picks up `pyenv` shims and single-Python installs.
 
-Two details matter for Python environments:
+Three runtime details:
 
 - **Symlinks on the interpreter path are never canonicalized.** PEP 405 virtual environments locate `../pyvenv.cfg` relative to `argv[0]` before resolving symlinks; canonicalizing `.venv/bin/python3` to the base interpreter would drop the virtual environment's `site-packages`.
 - **The child inherits tear's working directory.** Python always places the script's parent directory on `sys.path[0]`, so sibling imports (like `from service import ...`) work from any directory, while inheriting the caller's working directory keeps relative `PYTHONPATH` values (such as `PYTHONPATH=hosts/python/src`) working as expected.
+- **Replay paths preserve user spelling.** Printed replay commands keep the path as named (retaining `./` before names starting with `-`, preserving symlink names, and shell-quoting spaces).
+
+## 4. Known limits
+
+- With `--host`, a test id ending in `.py` must be passed with `--test <ID>` because a bare positional ending in `.py` is parsed as a file target.
+- A replay command printed under `uv run tear test ...` prints `tear test ...` and needs `uv run` in front again when `tear` is not installed on `PATH`.
+- Folder and no-target discovery searches four folders deep; deeper files can still be passed by path.
