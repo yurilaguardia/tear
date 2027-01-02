@@ -61,7 +61,7 @@ ALLOWED_MANYLINUX_LIBS = frozenset(
 _MACHINE_RE = re.compile(r"^\s*Machine:\s*(.+?)\s*$", re.MULTILINE)
 _NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 _GLIBC_VER_RE = re.compile(r"\bGLIBC_(\d+)\.(\d+)(?:\.\d+)?\b")
-_PLATFORM_TAG_RE = re.compile(r"^manylinux_\d+_\d+_x86_64$")
+_PLATFORM_TAG_RE = re.compile(r"^manylinux_(\d+)_(\d+)_x86_64$")
 
 
 def parse_elf_machine(readelf_header_output: str) -> str:
@@ -269,10 +269,8 @@ def _build_pbt_so(repo_root: Path, staging_dir: Path, env: dict[str, str]) -> Pa
 
 
 def _parse_glibc_from_tag(platform_tag: str) -> tuple[int, int] | None:
-    match = re.match(r"^manylinux_(\d+)_(\d+)_x86_64$", platform_tag)
-    if match:
-        return (int(match.group(1)), int(match.group(2)))
-    return None
+    match = _PLATFORM_TAG_RE.match(platform_tag)
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def validate_platform_tag_override(

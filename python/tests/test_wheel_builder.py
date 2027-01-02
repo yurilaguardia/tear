@@ -1377,3 +1377,147 @@ def test_tear_cli_symlink_parent_traversal_matches_os_resolution(
     assert venv_resolved.is_absolute()
     assert venv_resolved.resolve() == venv_tear.resolve()
 
+
+def test_tear_cli_preserves_shim_argv0_and_rejects_loops_and_file_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX symlink semantics test")
+
+    bin_dir = tmp_path / "bin"
+    shims_dir = tmp_path / "shims"
+    empty_cwd = tmp_path / "empty"
+    bin_dir.mkdir()
+    shims_dir.mkdir()
+    empty_cwd.mkdir()
+
+    # Multi-call dispatcher (like mise/busybox) that requires basename(argv[0]) == "tear".
+    dispatcher = bin_dir / "dispatcher"
+    dispatcher.write_text(
+        '#!/bin/sh\n'
+        'name=$(basename "$0")\n'
+        'if [ "$name" = "tear" ]; then\n'
+        '  echo "tear 0.4.0"\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "dispatcher error: $name" >&2\n'
+        'exit 1\n',
+        encoding="utf-8",
+    )
+    dispatcher.chmod(0o755)
+    shim_tear = shims_dir / "tear"
+    shim_tear.symlink_to(dispatcher)
+
+    # 1. TEAR_BIN pointing directly to the shim (absolute and relative) must preserve argv[0].
+    for raw_override, run_cwd in (
+        (str(shim_tear), empty_cwd),
+        ("./shims/tear", tmp_path),
+    ):
+        monkeypatch.chdir(run_cwd)
+        monkeypatch.setenv("TEAR_BIN", raw_override)
+        resolved = tear_cli.binary_path()
+        assert resolved.is_absolute()
+        assert resolved.name == "tear"
+        assert resolved == shim_tear.absolute()
+        assert tear_cli.main(["--version"], exec_process=False) == 0
+
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "TEAR_BIN": raw_override,
+            "PYTHONPATH": str(CLI_SRC_DIR),
+        }
+        main_proc = subprocess.run(
+            [sys.executable, "-c", "import tear_cli; raise SystemExit(tear_cli.main(['--version']))"],
+            cwd=run_cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert main_proc.stdout.strip() == "tear 0.4.0"
+
+        mod_proc = subprocess.run(
+            [sys.executable, "-m", "tear_cli", "--version"],
+            cwd=run_cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert mod_proc.stdout.strip() == "tear 0.4.0"
+
+    # 2. Bare TEAR_BIN=tear resolved via PATH=<shims>:... must preserve shims/tear argv[0].
+    path_with_shims = f"{shims_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
+    monkeypatch.chdir(empty_cwd)
+    monkeypatch.setenv("PATH", path_with_shims)
+    monkeypatch.setenv("TEAR_BIN", "tear")
+    resolved_via_path = tear_cli.binary_path()
+    assert resolved_via_path.is_absolute()
+    assert resolved_via_path.name == "tear"
+    assert resolved_via_path == shim_tear.absolute()
+    assert tear_cli.main(["--version"], exec_process=False) == 0
+
+    env_bare = {
+        "PATH": path_with_shims,
+        "TEAR_BIN": "tear",
+        "PYTHONPATH": str(CLI_SRC_DIR),
+    }
+    bare_main_proc = subprocess.run(
+        [sys.executable, "-c", "import tear_cli; raise SystemExit(tear_cli.main(['--version']))"],
+        cwd=empty_cwd,
+        env=env_bare,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert bare_main_proc.stdout.strip() == "tear 0.4.0"
+
+    bare_mod_proc = subprocess.run(
+        [sys.executable, "-m", "tear_cli", "--version"],
+        cwd=empty_cwd,
+        env=env_bare,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert bare_mod_proc.stdout.strip() == "tear 0.4.0"
+
+    # 3. Unset TEAR_BIN resolved via PATH=<shims>:... also preserves shims/tear argv[0].
+    monkeypatch.delenv("TEAR_BIN", raising=False)
+    monkeypatch.setattr(tear_cli, "_candidate_script_dirs", lambda: [tmp_path / "no-scripts"])
+    resolved_default = tear_cli.binary_path()
+    assert resolved_default == shim_tear.absolute()
+    assert resolved_default.name == "tear"
+
+    # 4. Symlink loop and regular-file parent traversal must raise FileNotFoundError
+    # (never RuntimeError or lexical fallback to cwd/tear).
+    trap_cwd = tmp_path / "trap"
+    trap_cwd.mkdir()
+    _make_fake_tear_script(trap_cwd / "tear", version="0.3.1")
+    (trap_cwd / "loop").symlink_to("loop")
+    (trap_cwd / "regular_file").write_text("not a directory\n", encoding="utf-8")
+
+    monkeypatch.chdir(trap_cwd)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    for bad_override in (
+        "./loop",
+        str(trap_cwd / "loop"),
+        "loop",
+        "./regular_file/../tear",
+        str(trap_cwd / "regular_file" / ".." / "tear"),
+    ):
+        monkeypatch.setenv("TEAR_BIN", bad_override)
+        with pytest.raises(FileNotFoundError, match="TEAR_BIN"):
+            tear_cli.binary_path()
+
+    monkeypatch.delenv("TEAR_BIN", raising=False)
+    monkeypatch.setattr(
+        tear_cli,
+        "_candidate_script_dirs",
+        lambda: [trap_cwd / "loop", trap_cwd / "regular_file" / ".."],
+    )
+    monkeypatch.setattr(tear_cli.shutil, "which", lambda _name: None)
+    with pytest.raises(FileNotFoundError, match="could not find"):
+        tear_cli.binary_path()
+
+
