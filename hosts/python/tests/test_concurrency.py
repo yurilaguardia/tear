@@ -687,3 +687,239 @@ def test_end_to_end_asyncio_race_shrink_and_replay_twice_with_tear_cli(
     assert replay.returncode == 1, f"replay --twice failed: {replay.stdout}\n{replay.stderr}"
     replay_report = json.loads(replay.stdout)
     assert replay_report["failure"]["kind"]["name"] == "balance-agrees"
+
+
+def test_cancelled_error_in_hooks_returns_defect_and_keeps_host_warm() -> None:
+    class _CancelHost(Host[dict[str, str | None], str, str, None]):
+        async def open(self, ctx: HostCtx) -> dict[str, str | None]:
+            if ctx.bug == "cancel-open":
+                task = asyncio.create_task(asyncio.sleep(10))
+                task.cancel()
+                await task
+            return {"phase": ctx.bug}
+
+        async def act(self, app: dict[str, str | None], action: str, ctx: HostCtx) -> str:
+            if action == "cancel":
+                task = asyncio.create_task(asyncio.sleep(10))
+                task.cancel()
+                await task
+            return "ok"
+
+        async def settle(self, app: dict[str, str | None], ctx: HostCtx) -> None:
+            if app["phase"] == "cancel-settle":
+                app["phase"] = None
+                task = asyncio.create_task(asyncio.sleep(10))
+                task.cancel()
+                await task
+
+        async def close(self, app: dict[str, str | None], ctx: HostCtx) -> None:
+            if app["phase"] == "cancel-close":
+                task = asyncio.create_task(asyncio.sleep(10))
+                task.cancel()
+                await task
+
+    class _CancelTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="cancel-test", hosts=[], concurrency=2)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"svc": _CancelHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("ok"), Choice.exact("cancel")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("svc", action)
+
+    sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+    replies = _run_requests(
+        _CancelTest(),
+        [
+            # 1. CancelledError in open -> defect, host remains warm
+            (1, OpenRequest(seed=1, now_ns=100, nodes=["main"], urls={}, data_dir="", bug="cancel-open")),
+            # 2. Normal open succeeds on same warm connection
+            (2, OpenRequest(seed=1, now_ns=100, nodes=["main"], urls={}, data_dir="", bug=None)),
+            # 3. CancelledError in single act -> defect
+            (3, ActRequest(node="main", now_ns=200, action="cancel")),
+            # 4-5. CancelledError in concurrent round -> defect on both replies
+            (4, ActRequest(node="main", now_ns=300, action="ok", schedules=sched2)),
+            (5, ActRequest(node="main", now_ns=300, action="cancel", schedules=sched2)),
+            # 6. Close succeeds cleanly
+            (6, CloseRequest()),
+            # 7. CancelledError in settle during open -> defect
+            (7, OpenRequest(seed=2, now_ns=100, nodes=["main"], urls={}, data_dir="", bug="cancel-settle")),
+            # 8-9. CancelledError in close -> defect on close, then warm next open works
+            (8, OpenRequest(seed=3, now_ns=100, nodes=["main"], urls={}, data_dir="", bug="cancel-close")),
+            (9, CloseRequest()),
+            # 10-11. Host is still warm and usable after cancel-close
+            (10, OpenRequest(seed=4, now_ns=100, nodes=["main"], urls={}, data_dir="", bug=None)),
+            (11, CloseRequest()),
+        ],
+    )
+    assert replies[0].ok is False and replies[0].error is not None
+    assert replies[0].error.kind is ErrorKind.DEFECT
+    assert replies[1].ok is True
+    assert replies[2].ok is False and replies[2].error is not None
+    assert replies[2].error.kind is ErrorKind.DEFECT
+    assert replies[3].ok is False and replies[3].error is not None
+    assert replies[3].error.kind is ErrorKind.DEFECT
+    assert replies[4].ok is False and replies[4].error is not None
+    assert replies[4].error.kind is ErrorKind.DEFECT
+    assert replies[5].ok is True
+    assert replies[6].ok is False and replies[6].error is not None
+    assert replies[6].error.kind is ErrorKind.DEFECT
+    assert replies[7].ok is True
+    assert replies[8].ok is False and replies[8].error is not None
+    assert replies[8].error.kind is ErrorKind.DEFECT
+    assert replies[9].ok is True
+    assert replies[10].ok is True
+
+
+def test_host_hooks_returning_gather_create_task_and_running_loop_futures() -> None:
+    async def _inc(app: list[int]) -> int:
+        await asyncio.sleep(0)
+        app[0] += 1
+        return 1
+
+    for mode in ("gather-sync-open", "gather-async-open", "create-task", "running-loop-task"):
+
+        class _FutureHost(Host[list[int], str, Any, None]):
+            def __init__(self, m: str) -> None:
+                self._mode = m
+
+            if mode == "gather-sync-open":
+
+                def open(self, ctx: HostCtx) -> list[int]:
+                    return [0]
+
+            else:
+
+                async def open(self, ctx: HostCtx) -> list[int]:
+                    return [0]
+
+            def act(self, app: list[int], action: str, ctx: HostCtx) -> Any:
+                if self._mode in ("gather-sync-open", "gather-async-open"):
+                    return asyncio.gather(_inc(app))
+                if self._mode == "create-task":
+                    return asyncio.create_task(_inc(app))
+                return asyncio.get_running_loop().create_task(_inc(app))
+
+        class _FutureTest(Test[int, str]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"future-{self._m}", hosts=[], concurrency=2)
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"db": _FutureHost(self._m)}
+
+            def state(self) -> int:
+                return 0
+
+            def choices(self, w: World[int]) -> list[Choice[str]]:
+                return [Choice.exact("add")]
+
+            def act(self, w: World[int], action: str) -> None:
+                w.send("db", action)
+                w.state += 1
+
+            def check(self, w: World[int]) -> None:
+                expect_eq("count", w.app("db")[0], w.state)
+
+        sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+        # Run two consecutive warm trials to confirm clean loop lifecycle across trials.
+        reqs: list[tuple[int, Request]] = []
+        req_id = 1
+        for seed in (1, 2):
+            reqs.extend(
+                [
+                    (req_id, OpenRequest(seed=seed, now_ns=100, nodes=["main"], urls={}, data_dir="")),
+                    (req_id + 1, ActRequest(node="main", now_ns=200, action="add", schedules=sched2)),
+                    (req_id + 2, ActRequest(node="main", now_ns=200, action="add", schedules=sched2)),
+                    (req_id + 3, CheckRequest(now_ns=200, calls=[])),
+                    (req_id + 4, CloseRequest()),
+                ]
+            )
+            req_id += 5
+        replies = _run_requests(_FutureTest(mode), reqs)
+        assert all(r.ok for r in replies), f"mode={mode} failed: {[r.error for r in replies if not r.ok]}"
+
+
+def test_uncaught_exception_in_loop_callback_and_detached_task_fails_trial() -> None:
+    for mode, expected_kind, expected_name in [
+        ("callback-assert", ErrorKind.ASSERT, "unique-id"),
+        ("task-assert", ErrorKind.ASSERT, "unique-id"),
+        ("task-cycle-assert", ErrorKind.ASSERT, "unique-id"),
+        ("callback-defect", ErrorKind.DEFECT, None),
+        ("task-defect", ErrorKind.DEFECT, None),
+    ]:
+
+        class _LateHost(Host[dict[str, int], str, int, None]):
+            def __init__(self, m: str) -> None:
+                self._mode = m
+
+            def open(self, ctx: HostCtx) -> dict[str, int]:
+                return {"n": 0}
+
+            async def act(self, app: dict[str, int], action: str, ctx: HostCtx) -> int:
+                done = asyncio.Event()
+
+                def _fail() -> None:
+                    try:
+                        if self._mode.endswith("assert"):
+                            expect_eq("unique-id", 1, 2)
+                        else:
+                            raise RuntimeError("background boom")
+                    finally:
+                        done.set()
+
+                async def _job() -> None:
+                    if self._mode == "task-cycle-assert":
+                        _self_ref = asyncio.current_task()
+                        assert _self_ref is not None
+                    _fail()
+
+                if self._mode.startswith("callback"):
+                    asyncio.get_running_loop().call_soon(_fail)
+                else:
+                    asyncio.create_task(_job())
+
+                await done.wait()
+                app["n"] += 1
+                return app["n"]
+
+        class _LateTest(Test[None, str]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"late-{self._m}", hosts=[])
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"svc": _LateHost(self._m)}
+
+            def choices(self, w: World[None]) -> list[Choice[str]]:
+                return [Choice.exact("write")]
+
+            def act(self, w: World[None], action: str) -> None:
+                w.send("svc", action)
+
+        replies = _run_requests(
+            _LateTest(mode),
+            [
+                (1, OpenRequest(seed=1, now_ns=100, nodes=["main"], urls={}, data_dir="")),
+                (2, ActRequest(node="main", now_ns=200, action="write")),
+                (3, CloseRequest()),
+            ],
+        )
+        assert replies[0].ok is True
+        assert replies[1].ok is False, f"mode={mode} silently passed!"
+        assert replies[1].error is not None
+        assert replies[1].error.kind is expected_kind
+        if expected_name is not None:
+            assert replies[1].failure is not None
+            assert replies[1].failure.name == expected_name
+        else:
+            assert "background boom" in replies[1].error.message
+        assert replies[2].ok is True

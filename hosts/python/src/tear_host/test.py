@@ -351,7 +351,8 @@ class World(Generic[StateT]):
     """Trial view passed to `choices`, `act`, `reply`, and `check`."""
 
     __slots__ = (
-        "state",
+        "_state",
+        "_readonly_mode",
         "step",
         "seed",
         "bug",
@@ -377,8 +378,10 @@ class World(Generic[StateT]):
         apps: dict[str, Any],
         recorder: _Recorder,
         services: set[str],
+        readonly_mode: str | None = None,
     ) -> None:
-        self.state: StateT = state
+        self._state: StateT = state
+        self._readonly_mode: str | None = readonly_mode
         self.step: int = step
         self.seed: int = seed
         self.bug: str | None = bug
@@ -389,6 +392,16 @@ class World(Generic[StateT]):
         self._apps: dict[str, Any] = apps
         self._recorder: _Recorder = recorder
         self._services: set[str] = services
+
+    @property
+    def state(self) -> StateT:
+        return self._state
+
+    @state.setter
+    def state(self, value: StateT) -> None:
+        if self._readonly_mode is not None:
+            raise HostError.defect(f"{self._readonly_mode} is read-only")
+        self._state = value
 
     def app(self, host: str) -> Any:
         """Return the live app instance opened by `host`."""

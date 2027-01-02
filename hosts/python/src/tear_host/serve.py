@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import gc
 import inspect
 import os
+import sys
 import traceback
-from collections.abc import Awaitable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
@@ -75,8 +78,55 @@ from .wire import (
 )
 
 
-async def _await_any(awaitable: Awaitable[Any]) -> Any:
-    return await awaitable
+def _assertion_location(exc: BaseException) -> str | None:
+    tb = exc.__traceback__
+    if tb is None:
+        return None
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    filename = os.path.basename(tb.tb_frame.f_code.co_filename)
+    if not filename:
+        return None
+    return f"{filename}:{tb.tb_lineno}"
+
+
+def _plain_assertion_failure(tag: str, exc: AssertionError) -> TestFailure:
+    loc = _assertion_location(exc)
+    name = f"{tag}:{loc}" if loc else tag
+    return TestFailure.assert_(name, str(exc) or "assertion failed")
+
+
+def _call_sync_test_hook(
+    hook_name: str, fn: Callable[..., Any], *args: Any
+) -> Any:
+    value = fn(*args)
+    if inspect.isawaitable(value):
+        if inspect.iscoroutine(value):
+            value.close()
+        raise HostError.defect(
+            f"Test.{hook_name} returned an awaitable; Test hooks must be synchronous"
+        )
+    return value
+
+
+def _configure_line_buffering() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(line_buffering=True)
+            except (OSError, ValueError):
+                pass
+
+
+def _flush_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
 
 
 @dataclass(slots=True)
@@ -165,6 +215,7 @@ class _Trial:
         self._info = info
         self._has_state_override = type(test).state is not Test.state
         self._runner: asyncio.Runner | None = None
+        self._loop_error: BaseException | None = None
         self._entries: list[tuple[str, Host[Any, Any, Any, Any]]] = []
         self._apps: dict[str, Any] = {}
         self._snapshots: dict[str, JsonValue] = {}
@@ -200,8 +251,10 @@ class _Trial:
 
         try:
             for host_name, host_impl in self._entries:
-                self._apps[host_name] = self._run_maybe_async(host_impl.open(self._ctx))
-            self._state = test.state()
+                self._apps[host_name] = self._invoke_host_hook(
+                    host_impl.open, self._ctx
+                )
+            self._state = _call_sync_test_hook("state", test.state)
             self._settle_hosts()
             self._observe_hosts()
             self._run_check(step=0)
@@ -209,13 +262,59 @@ class _Trial:
             self.close()
             raise
 
-    def _run_maybe_async(self, value: Any) -> Any:
-        if not inspect.isawaitable(value):
-            return value
+    def _ensure_runner(self) -> asyncio.Runner:
         if self._runner is None:
-            self._runner = asyncio.Runner()
-        coro = value if inspect.iscoroutine(value) else _await_any(value)
-        return self._runner.run(coro)
+            runner = asyncio.Runner()
+            loop = runner.get_loop()
+            loop.set_exception_handler(self._on_loop_exception)
+            self._runner = runner
+        return self._runner
+
+    def _on_loop_exception(
+        self, _loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+    ) -> None:
+        exc = context.get("exception")
+        if exc is None:
+            msg = str(context.get("message") or "unhandled event loop error")
+            exc = RuntimeError(msg)
+        if self._loop_error is None:
+            self._loop_error = exc
+
+    def _take_loop_error(self) -> BaseException | None:
+        err = self._loop_error
+        self._loop_error = None
+        return err
+
+    def _check_loop_error(self) -> None:
+        if self._loop_error is None:
+            gc.collect(0)
+        err = self._take_loop_error()
+        if err is not None:
+            raise err
+
+    def _invoke_host_hook(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        check_loop_error: bool = True,
+    ) -> Any:
+        runner = self._ensure_runner()
+
+        async def _run() -> Any:
+            res = fn(*args)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+
+        try:
+            result = runner.run(_run())
+        except BaseException:
+            self._loop_error = None
+            raise
+
+        if check_loop_error:
+            self._check_loop_error()
+        return result
 
     def _prepare(
         self,
@@ -232,7 +331,9 @@ class _Trial:
         if calls is not None:
             self._calls = list(calls)
 
-    def _make_world(self, step: int) -> World[Any]:
+    def _make_world(
+        self, step: int, *, readonly_mode: str | None = None
+    ) -> World[Any]:
         return World(
             state=self._state,
             step=step,
@@ -244,6 +345,7 @@ class _Trial:
             apps=self._apps,
             recorder=self._recorder,
             services=self._services,
+            readonly_mode=readonly_mode,
         )
 
     def _check_recorder_errors(self) -> None:
@@ -260,11 +362,14 @@ class _Trial:
                 continue
             app = self._apps[host_name]
             try:
-                self._run_maybe_async(host_impl.settle(app, self._ctx))
-            except HostError:
+                self._invoke_host_hook(
+                    host_impl.settle, app, self._ctx, check_loop_error=False
+                )
+            except (HostError, TestFailure, asyncio.CancelledError):
                 raise
             except Exception as exc:  # noqa: BLE001
                 raise HostError.no_quiet(str(exc) or type(exc).__name__) from exc
+            self._check_loop_error()
 
     def _observe_hosts(self) -> None:
         next_snaps: dict[str, JsonValue] = {}
@@ -288,18 +393,17 @@ class _Trial:
 
     def _run_check(self, step: int) -> None:
         self._recorder.begin_check()
-        world = self._make_world(step)
+        world = self._make_world(step, readonly_mode="check")
         raised: BaseException | None = None
         try:
-            self._test.check(world)
+            _call_sync_test_hook("check", self._test.check, world)
         except TestFailure as exc:
             raised = exc
         except AssertionError as exc:
-            raised = TestFailure.assert_("assert", str(exc) or "assertion failed")
+            raised = _plain_assertion_failure("check", exc)
         except BaseException as exc:  # noqa: BLE001
             raised = exc
         finally:
-            self._state = world.state
             self._recorder.finish()
 
         defect = self._recorder.take_defect()
@@ -317,8 +421,8 @@ class _Trial:
         if host_name not in self._apps:
             raise HostError.defect(f"send names no host {host_name!r}")
         host_impl = self._find_host(host_name)
-        raw_reply = self._run_maybe_async(
-            host_impl.act(self._apps[host_name], action, self._ctx)
+        raw_reply = self._invoke_host_hook(
+            host_impl.act, self._apps[host_name], copy.deepcopy(action), self._ctx
         )
         try:
             return normalize_app_json(raw_reply)
@@ -331,8 +435,8 @@ class _Trial:
         if host_name not in self._apps:
             raise HostError.defect(f"send names no host {host_name!r}")
         host_impl = self._find_host(host_name)
-        raw_replies = self._run_maybe_async(
-            host_impl.round(self._apps[host_name], actions, self._ctx)
+        raw_replies = self._invoke_host_hook(
+            host_impl.round, self._apps[host_name], copy.deepcopy(actions), self._ctx
         )
         if not isinstance(raw_replies, list) or len(raw_replies) != len(actions):
             got = len(raw_replies) if isinstance(raw_replies, Sequence) else type(raw_replies).__name__
@@ -360,11 +464,8 @@ class _Trial:
     ) -> list[ChoiceWire]:
         self._prepare(now_ns=now_ns, begin_step=begin_step, calls=calls)
         self._recorder.finish()
-        world = self._make_world(step)
-        try:
-            raw_choices = self._test.choices(world)
-        finally:
-            self._state = world.state
+        world = self._make_world(step, readonly_mode="choices")
+        raw_choices = _call_sync_test_hook("choices", self._test.choices, world)
         self._check_recorder_errors()
         wire_choices: list[ChoiceWire] = []
         for choice in raw_choices:
@@ -383,11 +484,11 @@ class _Trial:
         world = self._make_world(step)
         raised: BaseException | None = None
         try:
-            self._test.act(world, action)
+            _call_sync_test_hook("act", self._test.act, world, action)
         except TestFailure as exc:
             raised = exc
         except AssertionError as exc:
-            raised = TestFailure.assert_("assert", str(exc) or "assertion failed")
+            raised = _plain_assertion_failure(action_tag(action) or "act", exc)
         except BaseException as exc:  # noqa: BLE001
             raised = exc
         finally:
@@ -434,15 +535,17 @@ class _Trial:
         world = self._make_world(step)
         ranges: list[range] = []
         raised: BaseException | None = None
+        current_action: JsonValue = None
         try:
             for action in actions:
+                current_action = action
                 start = len(self._recorder.commands)
-                self._test.act(world, action)
+                _call_sync_test_hook("act", self._test.act, world, action)
                 ranges.append(range(start, len(self._recorder.commands)))
         except TestFailure as exc:
             raised = exc
         except AssertionError as exc:
-            raised = TestFailure.assert_("assert", str(exc) or "assertion failed")
+            raised = _plain_assertion_failure(action_tag(current_action) or "act", exc)
         except BaseException as exc:  # noqa: BLE001
             raised = exc
         finally:
@@ -542,7 +645,9 @@ class _Trial:
         for sent, reply_val in pending:
             world = self._make_world(step)
             try:
-                self._test.reply(world, sent, reply_val)
+                _call_sync_test_hook(
+                    "reply", self._test.reply, world, sent, reply_val
+                )
             except TestFailure as exc:
                 self._state = world.state
                 self._recorder.take_error()
@@ -556,7 +661,8 @@ class _Trial:
                 defect = self._recorder.take_defect()
                 if defect is not None:
                     raise HostError.defect(defect) from exc
-                plain = TestFailure.assert_("assert", str(exc) or "assertion failed")
+                tag = action_tag(sent.action) or sent.host or "reply"
+                plain = _plain_assertion_failure(tag, exc)
                 raise _wrap_reply_failure(plain, sent) from exc
             except BaseException:
                 self._state = world.state
@@ -598,24 +704,36 @@ class _Trial:
                 earliest = timer
         return earliest
 
-    def close(self) -> None:
+    def close(self, *, raise_error: bool = False) -> None:
+        first_error: BaseException | None = None
         try:
             for host_name, host_impl in reversed(self._entries):
-                app = self._apps.pop(host_name, None)
-                if app is None:
+                if host_name not in self._apps:
                     continue
+                app = self._apps.pop(host_name)
                 try:
-                    self._run_maybe_async(host_impl.close(app, self._ctx))
-                except Exception:  # noqa: BLE001
-                    pass
+                    self._invoke_host_hook(host_impl.close, app, self._ctx)
+                except (Exception, asyncio.CancelledError) as exc:
+                    if first_error is None:
+                        first_error = exc
         finally:
             if self._runner is not None:
                 runner = self._runner
                 self._runner = None
                 try:
-                    runner.close()
+                    gc.collect()
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    runner.close()
+                except (Exception, asyncio.CancelledError) as exc:
+                    if first_error is None:
+                        first_error = exc
+                loop_err = self._take_loop_error()
+                if first_error is None and loop_err is not None:
+                    first_error = loop_err
+        if raise_error and first_error is not None:
+            raise first_error
 
 
 @dataclass(slots=True)
@@ -670,7 +788,18 @@ def _prepare_tests(
     for idx, test in enumerate(test_list):
         if not isinstance(test, Test):
             raise TypeError(f"test {idx} must be a Test instance, got {type(test).__name__}")
+        for hook_name in ("info", "hosts"):
+            if inspect.iscoroutinefunction(getattr(test, hook_name, None)):
+                raise ValueError(
+                    f"test {idx}: Test.{hook_name} must be synchronous (async def is not supported)"
+                )
         raw_info = test.info()
+        for hook_name in ("state", "choices", "act", "reply", "check"):
+            if inspect.iscoroutinefunction(getattr(test, hook_name, None)):
+                raise ValueError(
+                    f"test {raw_info.id!r}: Test.{hook_name} must be synchronous "
+                    f"(async def is not supported)"
+                )
         declared_hosts = test.hosts()
         if not declared_hosts:
             raise ValueError(f"test {raw_info.id!r}: hosts must not be empty")
@@ -744,6 +873,8 @@ def _prepare_tests(
 def _write_reply(
     duplex: Duplex, reply: Reply, *, chunked: bool, limits: Limits
 ) -> None:
+    if duplex.description != "stdio":
+        _flush_stdio()
     try:
         line = encode_reply(reply)
         if chunked and len(line) > limits.max_frame_bytes:
@@ -789,12 +920,21 @@ def _finish_reply(
     if include_state:
         try:
             reply.state = trial.encode_state()
-        except BaseException as exc:  # noqa: BLE001
+        except (Exception, asyncio.CancelledError) as exc:
             if reply.ok:
                 prev_events = reply.events
                 reply = Reply.failed(reply.id, _map_exception(exc))
                 reply.events = prev_events
-    next_timer = trial.next_timer_ns()
+    try:
+        next_timer = trial.next_timer_ns()
+    except (Exception, asyncio.CancelledError) as exc:
+        if reply.ok:
+            prev_events = reply.events
+            prev_state = reply.state
+            reply = Reply.failed(reply.id, _map_exception(exc))
+            reply.events = prev_events
+            reply.state = prev_state
+        next_timer = None
     if reply.next_timer_ns is None:
         reply.next_timer_ns = next_timer
     reply.timers = {node: reply.next_timer_ns}
@@ -824,7 +964,7 @@ def _flush_round(
             step=step,
             begin_step=begin_step,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (Exception, asyncio.CancelledError) as exc:
         err = _map_exception(exc)
         for i, act in enumerate(acts):
             reply = _finish_reply(
@@ -1007,7 +1147,7 @@ def serve_tests_on(
 
                 try:
                     trial = _Trial(test_list[idx], infos[idx], req)
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, asyncio.CancelledError) as exc:
                     _write_reply(
                         duplex,
                         Reply.failed(req_id, _map_exception(exc)),
@@ -1135,7 +1275,7 @@ def serve_tests_on(
                         )
                         r = Reply.with_result(req_id, outcome.result)
                         r.commands = outcome.commands
-                    except Exception as exc:  # noqa: BLE001
+                    except (Exception, asyncio.CancelledError) as exc:
                         r = Reply.failed(req_id, _map_exception(exc))
                     reply = _finish_reply(
                         session.trial,
@@ -1164,15 +1304,19 @@ def serve_tests_on(
                         limits=lim,
                     )
                     continue
+                try:
+                    closing.trial.close(raise_error=True)
+                    r = Reply.quiet(req_id)
+                except (Exception, asyncio.CancelledError) as exc:
+                    r = Reply.failed(req_id, _map_exception(exc))
                 reply = _finish_reply(
                     closing.trial,
                     closing.node,
                     closing.now_ns,
-                    Reply.quiet(req_id),
+                    r,
                     include_state=True,
                     include_events=True,
                 )
-                closing.trial.close()
                 _write_reply(duplex, reply, chunked=chunked, limits=lim)
                 continue
 
@@ -1190,12 +1334,26 @@ def serve_tests_on(
                 continue
 
             if isinstance(req, TurnRequest):
+                if req.deliver is not UNSET or not req.timers:
+                    _write_reply(
+                        duplex,
+                        Reply.failed(
+                            req_id,
+                            ReplyError(
+                                kind=ErrorKind.PROTOCOL,
+                                message="a single-node host does not handle deliver turns",
+                            ),
+                        ),
+                        chunked=chunked,
+                        limits=lim,
+                    )
+                    continue
                 if req.now_ns > session.now_ns:
                     session.now_ns = req.now_ns
                 try:
                     session.trial.turn(now_ns=session.now_ns, step=session.step)
                     r = Reply.quiet(req_id)
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, asyncio.CancelledError) as exc:
                     r = Reply.failed(req_id, _map_exception(exc))
                 reply = _finish_reply(
                     session.trial,
@@ -1216,7 +1374,7 @@ def serve_tests_on(
                         now_ns=session.now_ns, step=session.step
                     )
                     r = Reply.with_result(req_id, snapshot)
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, asyncio.CancelledError) as exc:
                     r = Reply.failed(req_id, _map_exception(exc))
                 reply = _finish_reply(
                     session.trial,
@@ -1244,7 +1402,7 @@ def serve_tests_on(
                         req_id,
                         encode_choices_result(ChoicesResult(choices=choices)),
                     )
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, asyncio.CancelledError) as exc:
                     r = Reply.failed(req_id, _map_exception(exc))
                 reply = _finish_reply(
                     session.trial,
@@ -1265,7 +1423,7 @@ def serve_tests_on(
                         calls=req.calls, now_ns=session.now_ns, step=session.step
                     )
                     r = Reply.quiet(req_id)
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, asyncio.CancelledError) as exc:
                     r = Reply.failed(req_id, _map_exception(exc))
                 reply = _finish_reply(
                     session.trial,
@@ -1286,7 +1444,7 @@ def serve_tests_on(
                         calls=req.calls, now_ns=session.now_ns, step=session.step
                     )
                     r = Reply.quiet(req_id)
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, asyncio.CancelledError) as exc:
                     r = Reply.failed(req_id, _map_exception(exc))
                 reply = _finish_reply(
                     session.trial,
@@ -1350,6 +1508,8 @@ def serve_tests(
     _prepare_tests(tests)
     lim = limits if limits is not None else Limits()
     with open_transport(max_frame_bytes=lim.max_frame_bytes) as duplex:
+        if duplex.description != "stdio":
+            _configure_line_buffering()
         serve_tests_on(tests, duplex, chunked=True, limits=lim)
 
 
@@ -1377,6 +1537,7 @@ def dial(
         send_hello=True,
         max_frame_bytes=lim.max_frame_bytes,
     ) as duplex:
+        _configure_line_buffering()
         serve_tests_on(tests, duplex, chunked=True, limits=lim)
 
 

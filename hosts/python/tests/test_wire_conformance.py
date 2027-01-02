@@ -955,3 +955,17 @@ def test_extract_reply_id() -> None:
     assert extract_reply_id(b'{"id":"1"}') is None
     assert extract_reply_id(b"not json") is None
     assert extract_reply_id(b"\xff\xfe") is None
+
+
+def test_extract_reply_id_ignores_nested_duplicate_id_keys() -> None:
+    nested_dup = (
+        b'{"v":4,"id":42,"op":"act","node":"main","nowNs":"1",'
+        b'"action":{"id":1,"id":2},"schedules":{}}\n'
+    )
+    assert extract_reply_id(nested_dup) == 42
+    # Deeply nested duplicate id still preserves unambiguous top-level id.
+    deep_dup = b'{"v":4,"id":7,"payload":[{"nested":{"id":1,"id":2}}]}\n'
+    assert extract_reply_id(deep_dup) == 7
+    # Top-level duplicate id is still rejected as ambiguous.
+    top_dup = b'{"v":4,"id":42,"id":43,"action":{"id":1}}\n'
+    assert extract_reply_id(top_dup) is None
