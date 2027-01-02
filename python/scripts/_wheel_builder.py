@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import io
@@ -34,9 +35,11 @@ MODE_EXEC = 0o100755 << 16
 EXCLUDED_DIR_NAMES = frozenset(
     {"__pycache__", "tests", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 )
+EXCLUDED_DIR_SUFFIXES = (".egg-info", ".dist-info")
 EXCLUDED_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db"})
 EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo"})
 NATIVE_LIB_SUFFIXES = frozenset({".dylib", ".so", ".dll", ".pyd"})
+EXPECTED_PBT_ABI_VERSION = 2
 
 _PEP440_RE = re.compile(
     r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$"
@@ -252,23 +255,27 @@ def _validate_arcname(arcname: str) -> str:
     return normalized
 
 
+def _is_excluded_dir(name: str) -> bool:
+    return (
+        name in EXCLUDED_DIR_NAMES
+        or name.startswith(".")
+        or name.endswith(EXCLUDED_DIR_SUFFIXES)
+    )
+
+
 def collect_package_entries(
     src_dir: Path,
     *,
     exclude_native_libs: bool = False,
 ) -> list[WheelEntry]:
-    """Collect package files under src_dir, filtering caches, tests, and native libs."""
+    """Collect package files under src_dir, filtering caches, metadata, tests, and native libs."""
     if not src_dir.is_dir():
         raise FileNotFoundError(f"package source directory not found: {src_dir}")
 
     collected: list[WheelEntry] = []
     for root, dirs, files in os.walk(src_dir):
-        # Prune excluded or hidden directories deterministically.
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if d not in EXCLUDED_DIR_NAMES and not d.startswith(".")
-        )
+        # Prune excluded, hidden, and stray metadata directories deterministically.
+        dirs[:] = sorted(d for d in dirs if not _is_excluded_dir(d))
         root_path = Path(root)
         for filename in sorted(files):
             if filename in EXCLUDED_FILE_NAMES:
@@ -500,6 +507,38 @@ def verify_tear_binary_version(binary_path: Path, expected_version: str) -> None
         )
 
 
+def verify_pbt_lib_abi(
+    lib_path: Path,
+    *,
+    expected_abi: int = EXPECTED_PBT_ABI_VERSION,
+) -> int:
+    """Load lib_path via ctypes and assert tear_pbt_abi_version() == expected_abi."""
+    resolved = lib_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"native tear-pbt library not found: {resolved}")
+
+    try:
+        lib = ctypes.CDLL(str(resolved))
+    except OSError as exc:
+        raise RuntimeError(f"failed to load native tear-pbt library {resolved}: {exc}") from exc
+
+    try:
+        abi_fn = lib.tear_pbt_abi_version
+    except AttributeError as exc:
+        raise RuntimeError(
+            f"native tear-pbt library {resolved} is missing required symbol 'tear_pbt_abi_version'"
+        ) from exc
+
+    abi_fn.argtypes = []
+    abi_fn.restype = ctypes.c_uint32
+    actual_abi = int(abi_fn())
+    if actual_abi != expected_abi:
+        raise RuntimeError(
+            f"native tear-pbt library {resolved} reports ABI {actual_abi}, expected {expected_abi}"
+        )
+    return actual_abi
+
+
 def verify_wheel(wheel_path: Path) -> list[str]:
     """Verify PEP 427 invariants of a built wheel. Returns a list of error strings."""
     errors: list[str] = []
@@ -587,6 +626,14 @@ def verify_wheel(wheel_path: Path) -> list[str]:
             parts = info.filename.split("/")
             if any(p in EXCLUDED_DIR_NAMES for p in parts):
                 errors.append(f"forbidden directory in wheel: {info.filename}")
+            if any(p.endswith(".egg-info") for p in parts):
+                errors.append(f"forbidden .egg-info directory in wheel: {info.filename}")
+            for idx, part in enumerate(parts):
+                if part.endswith(".dist-info") and not (idx == 0 and part == dist_info):
+                    errors.append(
+                        f"forbidden foreign or nested .dist-info directory in wheel: {info.filename}"
+                    )
+                    break
             basename = parts[-1]
             if basename in EXCLUDED_FILE_NAMES or Path(basename).suffix.lower() in EXCLUDED_SUFFIXES:
                 errors.append(f"forbidden file in wheel: {info.filename}")
@@ -738,16 +785,29 @@ def check_consistency(repo_root: Path = DEFAULT_REPO_ROOT) -> list[str]:
 
     # Ensure no built wheels are tracked in git.
     if (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "*.whl"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            tracked_wheels = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-            for whl in tracked_wheels:
-                errors.append(f"built wheel must not be committed in git: {whl}")
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "ls-files", "*.whl"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            errors.append(
+                "could not verify tracked wheels: `git` executable not found in PATH "
+                f"(repository contains {repo_root / '.git'})"
+            )
+        else:
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                errors.append(
+                    f"could not verify tracked wheels: `git ls-files` exited with {proc.returncode}"
+                    + (f": {detail}" if detail else "")
+                )
+            else:
+                tracked_wheels = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+                for whl in tracked_wheels:
+                    errors.append(f"built wheel must not be committed in git: {whl}")
 
     return errors
 

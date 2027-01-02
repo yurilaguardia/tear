@@ -22,22 +22,22 @@ This follows the split in `npm/scripts/stage-release.ts` (top-level meta-package
 `tear-cli` places the native Rust binary directly at `tear_cli-<version>.data/scripts/tear` inside the wheel with Unix mode `0o100755` (the PEP 427 pattern used by `ruff` and `uv`):
 
 - **`pip install`, `uv add`, `uv run tear`, and `uv tool install`** unpack `.data/scripts/tear` directly into the environment's `bin/` (or `Scripts/`) directory and preserve its executable bit. Running `tear` executes the native binary directly with zero Python startup overhead.
-- **`tear_cli.binary_path()`** lets Python tools and test harnesses locate the binary reliably regardless of whether the venv's `bin/` is on `PATH`. It checks, in order: `TEAR_BIN`, `sysconfig.get_path("scripts")`, `Path(sys.executable).parent` (before resolving symlinks, so venv interpreters find the venv's `bin/tear`), `sys.prefix/bin`, the user-scheme scripts directory, and `PATH`.
+- **`tear_cli.binary_path()`** lets Python tools and test harnesses locate the binary reliably regardless of whether the environment's `bin/` is on `PATH`. It always returns an absolute path and checks, in order: `TEAR_BIN` (resolving relative paths such as `./tear` against the current working directory and bare names against the working directory then `PATH`); if `tear_cli` itself was imported from the user site-packages directory (such as after `pip install --user`), the user-scheme scripts directory first; then `sysconfig.get_path("scripts")`, `Path(sys.executable).parent` (before resolving symlinks, so venv interpreters find the venv's `bin/tear`), `sys.prefix/bin`, the user-scheme scripts directory (when not already checked first), and `PATH`.
 - **`python -m tear_cli ...`** forwards to `binary_path()` using `os.execv` on POSIX (replacing the process cleanly so signals, TTYs, and exit codes behave identically to invoking `tear` directly) and `subprocess.run` as a fallback elsewhere.
 
 ## 3. Stdlib-only PEP 427 wheel builder
 
 `python/scripts/_wheel_builder.py` builds wheels using only the Python `>= 3.11` standard library (`zipfile`, `hashlib`, `base64`, `csv`, `tomllib`, `subprocess`, `pathlib`). No third-party Python build backend (`build`, `wheel`, `setuptools`, `hatchling`, `auditwheel`, `maturin`) is required on a build host.
 
-Every wheel produced by `_wheel_builder.py` satisfies PEP 427 and is reproducible:
+Wheel assembly in `_wheel_builder.py` satisfies PEP 427 and is byte-for-byte deterministic for fixed input binaries (note that `tear` CLI binary bytes can still differ across clean checkout paths because existing Rust code embeds build-time paths):
 
 - Fixed zip timestamps (`2026-01-01 00:00:00`), deterministic sorted entry order, explicit Unix permissions (`0o100755` for executables and shared libraries, `0o100644` for regular files).
 - Core Metadata 2.1 `.dist-info/METADATA` (with `Name`, `Version`, `Summary`, `License`, `Requires-Python`, `Requires-Dist`, and `README.md` body when present).
 - `.dist-info/WHEEL` with `Wheel-Version: 1.0`, `Generator: tear-wheel-builder`, `Root-Is-Purelib: true` for `py3-none-any` (`tear`, `tear-host`) and `false` for platform wheels (`tear-pbt`, `tear-cli`).
 - `.dist-info/licenses/LICENSE` copied from the repository root `LICENSE`.
 - `.dist-info/RECORD` listing every member's unpadded urlsafe base64 SHA-256 digest and byte length, ending with `RECORD,,`.
-- Strict filtering: `__pycache__/`, `*.pyc`, `*.pyo`, `.DS_Store`, `tests/`, and non-target native libraries (`.dylib`, `.so`, `.dll`, `.pyd`) are stripped when collecting Python sources, and only the explicitly built target native library is added to `tear_pbt/_core/`. A Linux `tear-pbt` wheel can never accidentally include a checked-in macOS `.dylib`, or vice versa.
-- Post-build self-verification (`verify_wheel`) re-reads every written `.whl` and validates zip integrity, `WHEEL`/`METADATA` headers, `RECORD` digests and sizes, forbidden files, and executable mode bits.
+- Strict filtering: `__pycache__/`, `*.pyc`, `*.pyo`, `.DS_Store`, `tests/`, `*.egg-info/`, stray `*.dist-info/`, cache directories (`.mypy_cache/`, `.ruff_cache/`, `.pytest_cache/`), and non-target native libraries (`.dylib`, `.so`, `.dll`, `.pyd`) are stripped when collecting Python sources, and only the explicitly built target native library is added to `tear_pbt/_core/`. A Linux `tear-pbt` wheel can never accidentally include a checked-in macOS `.dylib`, or vice versa.
+- Post-build self-verification (`verify_wheel`) re-reads every written `.whl` and validates zip integrity, `WHEEL`/`METADATA` headers, `RECORD` digests and sizes, forbidden files and stray `.egg-info`/`.dist-info` directories, and executable mode bits.
 
 ## 4. Platform tags and build scripts
 
@@ -47,7 +47,7 @@ Both native components (`tear` and `libtear_pbt_ffi`) have no CPython C-API depe
 
 - Requires only Python `>= 3.11`, Rust `1.98.1` (`aarch64-apple-darwin`), and Apple Command Line Tools (`clang`, `lipo`, `otool`).
 - Sets `MACOSX_DEPLOYMENT_TARGET=11.0` when compiling both `tear-cli` (and its embedded `tear-det` helpers) and `libtear_pbt_ffi.dylib` (staged in a temporary directory via `pbt/python/scripts/build_core.py --output` so the git tree stays clean).
-- Verifies `lipo -archs` reports `arm64`, `otool -L` links only `/usr/lib/` and `/System/Library/` (plus self `@rpath/libtear_pbt_ffi.dylib`, rejecting any Homebrew or `/usr/local` dylib), and `tear --version` matches `crates/tear-cli/Cargo.toml`.
+- Verifies `lipo -archs` reports `arm64`, `otool -L` links only `/usr/lib/` and `/System/Library/` (plus self `@rpath/libtear_pbt_ffi.dylib`, rejecting any Homebrew or `/usr/local` dylib), `tear --version` matches `crates/tear-cli/Cargo.toml`, and `verify_pbt_lib_abi` confirms `libtear_pbt_ffi.dylib` exports the expected `tear_pbt_abi_version()` when running on macOS arm64.
 - Emits all four wheels into `python/dist/macos-arm64/` with platform tag `macosx_11_0_arm64`.
 
 ### Linux x86_64 (`python/scripts/build_linux_x86_64.py`)
@@ -58,8 +58,8 @@ Both native components (`tear` and `libtear_pbt_ffi`) have no CPython C-API depe
 - Verifies both ELF binaries via `readelf`:
   - `readelf -h`: machine is `x86-64`.
   - `readelf -d`: `DT_NEEDED` entries contain only PEP 600 baseline system libraries (`libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `librt.so.1`, `libgcc_s.so.1`, `ld-linux-x86-64.so.2`). Any extra shared library (for example `libssl.so.3` or `libstdc++.so.6`) fails the build.
-  - `readelf --version-info`: finds the highest required `GLIBC_<major>.<minor>` symbol version across both `tear` and `libtear_pbt_ffi.so`, applies a floor of `2.17`, and emits the honest PEP 600 tag `manylinux_<major>_<minor>_x86_64` (for example `manylinux_2_35_x86_64` on Ubuntu 22.04 or `manylinux_2_39_x86_64` on Ubuntu 24.04). An explicit `--platform-tag` override is also supported.
-- Verifies `tear --version` matches `crates/tear-cli/Cargo.toml` and emits all four wheels into `python/dist/linux-x86_64/`.
+  - `readelf --version-info`: finds the highest required `GLIBC_<major>.<minor>` symbol version across both `tear` and `libtear_pbt_ffi.so`, applies a floor of `2.17`, and emits the honest PEP 600 tag `manylinux_<major>_<minor>_x86_64` (for example `manylinux_2_34_x86_64` observed on Ubuntu 22.04, or `manylinux_2_39_x86_64` on Ubuntu 24.04). An explicit `--platform-tag` override is supported as long as it does not claim a lower glibc version than the detected symbol floor.
+- Verifies `tear --version` matches `crates/tear-cli/Cargo.toml`, runs `verify_pbt_lib_abi` on `libtear_pbt_ffi.so` when executing on Linux x86_64, and emits all four wheels into `python/dist/linux-x86_64/`.
 
 ## 5. Alternatives considered and rejected
 
@@ -77,4 +77,4 @@ Both native components (`tear` and `libtear_pbt_ffi`) have no CPython C-API depe
 python3 python/scripts/_wheel_builder.py --check
 ```
 
-validates that `python/pyproject.toml`, `python/cli/pyproject.toml`, `pbt/python/pyproject.toml`, and `hosts/python/pyproject.toml` (when present) all match `crates/tear-cli/Cargo.toml`, that `tear` pins exact `==<version>` dependencies on `tear-pbt`, `tear-host`, and `tear-cli`, that every package declares `license = "MIT"` and `requires-python = ">=3.11"`, and that no `.whl` files are committed to git. Both platform build scripts run this check before compiling.
+validates that `python/pyproject.toml`, `python/cli/pyproject.toml`, `pbt/python/pyproject.toml`, and `hosts/python/pyproject.toml` (when present) all match `crates/tear-cli/Cargo.toml`, that `tear` pins exact `==<version>` dependencies on `tear-pbt`, `tear-host`, and `tear-cli`, that every package declares `license = "MIT"` and `requires-python = ">=3.11"`, and that no `.whl` files are committed to git (failing explicitly if `.git` exists and `git ls-files` is unavailable or exits non-zero). Both platform build scripts run this check before compiling.
