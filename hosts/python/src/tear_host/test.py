@@ -1,0 +1,541 @@
+"""High-level `Test`, `World`, `Choice`, `Env`, `Sent`, and `HostEvent` API."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, Generic, Literal, TypeVar, cast
+
+from .failure import HostError, TestFailure
+from .gen import GenDesc
+from .json_codec import (
+    U64_MAX,
+    JsonCodecError,
+    JsonDepthError,
+    JsonValue,
+    normalize_app_json,
+)
+from .wire import (
+    MAX_LABEL_CATEGORY_BYTES,
+    MAX_LABEL_TAG_BYTES,
+    MAX_LABELS_PER_CHECK,
+    MAX_U32,
+    ChoiceWire,
+    Command,
+    EnvCommand,
+    ExactChoiceWire,
+    FailureWire,
+    GeneratedChoiceWire,
+    Label,
+    OpenCall,
+    ServiceReplyCommand,
+    TestInfo,
+)
+from .host import Host
+
+StateT = TypeVar("StateT")
+ActionT = TypeVar("ActionT")
+
+_Mode = Literal["idle", "act", "check"]
+
+
+def _validate_weight(weight: int | None) -> int | None:
+    if weight is None:
+        return None
+    if isinstance(weight, bool) or not isinstance(weight, int) or weight < 1 or weight > MAX_U32:
+        raise ValueError(f"a choice's weight must be an integer in 1..{MAX_U32}, got {weight!r}")
+    return int(weight)
+
+
+@dataclass(slots=True)
+class HostEvent:
+    """A history entry recorded during a step via `World.emit`."""
+
+    name: str
+    data: JsonValue = None
+
+
+@dataclass(frozen=True, slots=True)
+class Sent:
+    """One send recorded by `World.send`, passed to `Test.reply` when its reply arrives."""
+
+    id: str
+    step: int
+    host: str
+    action: JsonValue
+
+
+class Choice(Generic[ActionT]):
+    """One weighted choice offered by `Test.choices`: an exact action or a named generator."""
+
+    __slots__ = ("_kind", "_action", "_name", "_gen", "_weight")
+
+    def __init__(
+        self,
+        *,
+        kind: Literal["exact", "generated"],
+        action: Any = None,
+        name: str | None = None,
+        gen: GenDesc | None = None,
+        weight: int | None = None,
+    ) -> None:
+        self._kind: Literal["exact", "generated"] = kind
+        self._action: Any = action
+        self._name: str | None = name
+        self._gen: GenDesc | None = gen
+        self._weight: int | None = _validate_weight(weight)
+
+    @property
+    def kind(self) -> Literal["exact", "generated"]:
+        return self._kind
+
+    @property
+    def weight(self) -> int | None:
+        return self._weight
+
+    @property
+    def action(self) -> ActionT:
+        if self._kind != "exact":
+            raise AttributeError("generated Choice has no exact 'action'")
+        return cast(ActionT, self._action)
+
+    @property
+    def name(self) -> str:
+        if self._kind != "generated" or self._name is None:
+            raise AttributeError("exact Choice has no generated 'name'")
+        return self._name
+
+    @property
+    def gen(self) -> GenDesc:
+        if self._kind != "generated" or self._gen is None:
+            raise AttributeError("exact Choice has no 'gen'")
+        return self._gen
+
+    @classmethod
+    def exact(cls, action: ActionT, weight: int | None = None) -> Choice[ActionT]:
+        """Offer an exact JSON-serializable action."""
+        return cls(kind="exact", action=action, weight=weight)
+
+    @classmethod
+    def generated(
+        cls, name: str, gen: GenDesc, weight: int | None = None
+    ) -> Choice[Any]:
+        """Offer actions drawn from `gen`, named `name` on tear's tape."""
+        if not isinstance(name, str) or not name:
+            raise ValueError("a generated choice's name must not be empty")
+        if not isinstance(gen, GenDesc):
+            raise TypeError(f"Choice.generated expects GenDesc, got {type(gen).__name__}")
+        return cls(kind="generated", name=name, gen=gen, weight=weight)
+
+    def with_weight(self, weight: int) -> Choice[ActionT]:
+        """Return a copy of this choice with relative `weight` (>= 1)."""
+        checked = _validate_weight(weight)
+        return Choice(
+            kind=self._kind,
+            action=self._action,
+            name=self._name,
+            gen=self._gen,
+            weight=checked,
+        )
+
+    def to_wire(self) -> ChoiceWire:
+        """Convert this choice to its protocol v4 `ChoiceWire` form."""
+        weight = self._weight
+        if weight is not None and (
+            isinstance(weight, bool) or not isinstance(weight, int) or weight < 1 or weight > MAX_U32
+        ):
+            raise TestFailure.assert_("choices", "a choice's weight must be at least 1")
+        if self._kind == "exact":
+            try:
+                norm_action = normalize_app_json(self._action)
+            except (JsonCodecError, JsonDepthError) as exc:
+                raise TestFailure.assert_("choices", f"invalid action: {exc}") from exc
+            return ExactChoiceWire(action=norm_action, weight=weight)
+        if not self._name:
+            raise TestFailure.assert_(
+                "choices", "a generated choice's name must not be empty"
+            )
+        if self._gen is None:
+            raise TestFailure.assert_(
+                "choices", "a generated choice needs a generator"
+            )
+        return GeneratedChoiceWire(
+            name=self._name,
+            gen=self._gen.to_dict(),
+            weight=weight,
+        )
+
+    def __repr__(self) -> str:
+        if self._kind == "exact":
+            return f"Choice.exact({self._action!r}, weight={self._weight!r})"
+        return f"Choice.generated({self._name!r}, {self._gen!r}, weight={self._weight!r})"
+
+
+@dataclass(slots=True)
+class _RecordedSend:
+    host: str
+    action: JsonValue
+    id: str
+
+
+@dataclass(slots=True)
+class _RecordedCommand:
+    command: Command
+
+
+_RecordedItem = _RecordedSend | _RecordedCommand
+
+
+class _Recorder:
+    """Internal per-trial hook recorder shared by `World`, `Env`, and `_Trial`."""
+
+    __slots__ = (
+        "mode",
+        "commands",
+        "error",
+        "defect",
+        "labels",
+        "label_keys",
+        "sends",
+        "events",
+        "reported_events",
+    )
+
+    def __init__(self) -> None:
+        self.mode: _Mode = "idle"
+        self.commands: list[_RecordedItem] = []
+        self.error: FailureWire | None = None
+        self.defect: str | None = None
+        self.labels: list[Label] = []
+        self.label_keys: set[tuple[str, str]] = set()
+        self.sends: dict[str, int] = {}
+        self.events: list[HostEvent] = []
+        self.reported_events: int = 0
+
+    def begin_act(self) -> None:
+        self.mode = "act"
+        self.commands.clear()
+        self.error = None
+        self.defect = None
+
+    def begin_check(self) -> None:
+        self.mode = "check"
+        self.labels.clear()
+        self.label_keys.clear()
+        self.error = None
+        self.defect = None
+
+    def finish(self) -> None:
+        self.mode = "idle"
+
+    def take_error(self) -> FailureWire | None:
+        err = self.error
+        self.error = None
+        return err
+
+    def take_defect(self) -> str | None:
+        defect = self.defect
+        self.defect = None
+        return defect
+
+    def fail(self, failure: FailureWire) -> None:
+        if self.error is None:
+            self.error = failure
+
+    def fail_defect(self, message: str) -> None:
+        if self.defect is None:
+            self.defect = message
+
+    def act_only(self, what: str) -> bool:
+        if self.mode == "act":
+            return True
+        self.fail(FailureWire(name="act", message=f"{what} is only for act"))
+        return False
+
+    def collect_label(self, tag: str, category: str) -> None:
+        if self.mode != "check":
+            self.fail_defect("collect is only available in check")
+            return
+        if (
+            not isinstance(tag, str)
+            or not tag
+            or len(tag.encode("utf-8")) > MAX_LABEL_TAG_BYTES
+        ):
+            self.fail_defect(
+                f"collect: tag must be a non-empty string up to {MAX_LABEL_TAG_BYTES} bytes"
+            )
+            return
+        if (
+            not isinstance(category, str)
+            or not category
+            or len(category.encode("utf-8")) > MAX_LABEL_CATEGORY_BYTES
+        ):
+            self.fail_defect(
+                f"collect: category must be a non-empty string up to {MAX_LABEL_CATEGORY_BYTES} bytes"
+            )
+            return
+        key = (category, tag)
+        if key in self.label_keys:
+            return
+        if len(self.labels) >= MAX_LABELS_PER_CHECK:
+            self.fail_defect(
+                f"collect: more than {MAX_LABELS_PER_CHECK} labels in one check"
+            )
+            return
+        self.label_keys.add(key)
+        self.labels.append(Label.in_category(category, tag))
+
+    def take_events(self) -> list[HostEvent]:
+        out = self.events[self.reported_events :]
+        self.reported_events = len(self.events)
+        return list(out)
+
+    def clear_step_events(self) -> None:
+        self.events.clear()
+        self.reported_events = 0
+
+
+class Env:
+    """Environment-change commands recorded during `Test.act`."""
+
+    __slots__ = ("_recorder",)
+
+    def __init__(self, recorder: _Recorder) -> None:
+        self._recorder = recorder
+
+    def hold(self, link: str) -> None:
+        """Hold traffic on `link`."""
+        self._record({"kind": "hold", "link": link})
+
+    def release(self, link: str) -> None:
+        """Release a previously held `link`."""
+        self._record({"kind": "release", "link": link})
+
+    def advance(self, ms: int) -> None:
+        """Advance virtual time by `ms` milliseconds."""
+        if isinstance(ms, bool) or not isinstance(ms, int) or ms < 0 or ms > U64_MAX:
+            raise ValueError(f"env.advance: ms must be an integer in 0..{U64_MAX}, got {ms!r}")
+        self._record({"kind": "advance", "by": {"ms": int(ms)}})
+
+    def cut(self, link: str) -> None:
+        """Cut the link `"from>to"`."""
+        if ">" in link:
+            src, dst = link.split(">", 1)
+        else:
+            src, dst = link, ""
+        self._record({"kind": "cut", "between": [src, dst]})
+
+    def restart(self, host: str) -> None:
+        """Restart `host`."""
+        self._record({"kind": "restart", "host": host})
+
+    def evict(self, node: str) -> None:
+        """Evict `node`."""
+        self._record({"kind": "evict", "node": node})
+
+    def _record(self, action: dict[str, JsonValue]) -> None:
+        if not self._recorder.act_only("env"):
+            return
+        try:
+            normalized = normalize_app_json(action)
+        except (JsonCodecError, JsonDepthError) as exc:
+            self._recorder.fail(
+                FailureWire(name="env", message=f"invalid env change: {exc}")
+            )
+            return
+        assert isinstance(normalized, dict)
+        self._recorder.commands.append(_RecordedCommand(EnvCommand(action=normalized)))
+
+
+class World(Generic[StateT]):
+    """Trial view passed to `choices`, `act`, `reply`, and `check`."""
+
+    __slots__ = (
+        "state",
+        "step",
+        "seed",
+        "bug",
+        "now_ns",
+        "snapshots",
+        "calls",
+        "env",
+        "_apps",
+        "_recorder",
+        "_services",
+    )
+
+    def __init__(
+        self,
+        *,
+        state: StateT,
+        step: int,
+        seed: int,
+        bug: str | None,
+        now_ns: int,
+        snapshots: dict[str, JsonValue],
+        calls: list[OpenCall],
+        apps: dict[str, Any],
+        recorder: _Recorder,
+        services: set[str],
+    ) -> None:
+        self.state: StateT = state
+        self.step: int = step
+        self.seed: int = seed
+        self.bug: str | None = bug
+        self.now_ns: int = now_ns
+        self.snapshots: dict[str, JsonValue] = snapshots
+        self.calls: list[OpenCall] = calls
+        self.env: Env = Env(recorder)
+        self._apps: dict[str, Any] = apps
+        self._recorder: _Recorder = recorder
+        self._services: set[str] = services
+
+    def app(self, host: str) -> Any:
+        """Return the live app instance opened by `host`."""
+        if host not in self._apps:
+            raise HostError.defect(f"no host {host!r} in this trial")
+        return self._apps[host]
+
+    def snapshot(self, host: str) -> JsonValue | None:
+        """Return the last snapshot observed from `host`, or None."""
+        return self.snapshots.get(host)
+
+    @property
+    def events(self) -> list[HostEvent]:
+        """Return all events emitted during the current step."""
+        return list(self._recorder.events)
+
+    def emit(self, name: str, data: JsonValue = None) -> None:
+        """Record a history entry for the current step."""
+        if not isinstance(name, str) or not name:
+            raise ValueError("emit needs a non-empty name")
+        norm_data = None if data is None else normalize_app_json(data)
+        self._recorder.events.append(HostEvent(name=name, data=norm_data))
+
+    def collect(self, tag: str, category: str = "events") -> None:
+        """Record a coverage label (only valid inside `Test.check`)."""
+        self._recorder.collect_label(tag, category)
+
+    def send(self, host: str, action: JsonValue) -> Sent:
+        """Schedule `action` to be sent to local `host` (only valid inside `Test.act`)."""
+        if not self._recorder.act_only("send"):
+            return Sent(id="", step=self.step, host=host, action=None)
+        if host not in self._apps:
+            self._recorder.fail(
+                FailureWire(name="act", message=f"send: no host {host!r}")
+            )
+            return Sent(id="", step=self.step, host=host, action=None)
+        try:
+            norm_action = normalize_app_json(action)
+        except (JsonCodecError, JsonDepthError) as exc:
+            self._recorder.fail(
+                FailureWire(name="act", message=f"send: the action isn't JSON: {exc}")
+            )
+            return Sent(id="", step=self.step, host=host, action=None)
+        count = self._recorder.sends.get(host, 0) + 1
+        self._recorder.sends[host] = count
+        send_id = f"{host}#{count}"
+        self._recorder.commands.append(
+            _RecordedSend(host=host, action=norm_action, id=send_id)
+        )
+        return Sent(id=send_id, step=self.step, host=host, action=norm_action)
+
+    def reply_service(self, service: str, call: str, part: JsonValue) -> None:
+        """Answer an open stand-in service `call` with one reply `part` (only valid in `Test.act`)."""
+        if not self._recorder.act_only("reply_service"):
+            return
+        if service not in self._services:
+            self._recorder.fail(
+                FailureWire(
+                    name="act",
+                    message=f"reply_service: {service!r} is not a declared service",
+                )
+            )
+            return
+        if not isinstance(call, str) or not call:
+            self._recorder.fail(
+                FailureWire(
+                    name="act",
+                    message="reply_service: the call id must not be empty",
+                )
+            )
+            return
+        try:
+            norm_part = normalize_app_json(part)
+        except (JsonCodecError, JsonDepthError) as exc:
+            self._recorder.fail(
+                FailureWire(
+                    name="act",
+                    message=f"reply_service: the part isn't JSON: {exc}",
+                )
+            )
+            return
+        self._recorder.commands.append(
+            _RecordedCommand(
+                ServiceReplyCommand(service=service, call=call, part=norm_part)
+            )
+        )
+
+
+class Test(Generic[StateT, ActionT]):
+    """A model-based test served by a Python host process."""
+
+    __test__: ClassVar[bool] = False
+
+    def info(self) -> TestInfo:
+        """Return test metadata (`hosts` is automatically populated from `self.hosts()`)."""
+        raise NotImplementedError
+
+    def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+        """Return the named local hosts this test composes, in declaration order."""
+        raise NotImplementedError
+
+    def state(self) -> StateT:
+        """Return the trial's initial reference state (default: stateless `None`)."""
+        return cast(StateT, None)
+
+    def choices(self, w: World[StateT]) -> Sequence[Choice[ActionT]]:
+        """Return the weighted choices available for the next step (empty ends the trial)."""
+        raise NotImplementedError
+
+    def act(self, w: World[StateT], action: ActionT) -> None:
+        """Record sends, service replies, and environment changes for `action`."""
+        raise NotImplementedError
+
+    def reply(self, w: World[StateT], sent: Sent, reply: JsonValue) -> None:
+        """Handle one host reply that arrived this step (default: no-op)."""
+        return None
+
+    def check(self, w: World[StateT]) -> None:
+        """Check read-only invariants at quiet after boot and every step (default: no-op)."""
+        return None
+
+
+def action_tag(action: JsonValue) -> str | None:
+    """Extract an action's tag: string value, `kind`/`op`/`type` field, or sole object key."""
+    if isinstance(action, str):
+        return action if action else None
+    if not isinstance(action, dict):
+        return None
+    for key in ("kind", "op", "type"):
+        val = action.get(key)
+        if isinstance(val, str) and val:
+            return val
+    if len(action) == 1:
+        sole_key = next(iter(action))
+        if isinstance(sole_key, str) and sole_key:
+            return sole_key
+    return None
+
+
+__all__ = [
+    "ActionT",
+    "Choice",
+    "Env",
+    "HostEvent",
+    "Sent",
+    "StateT",
+    "Test",
+    "World",
+    "action_tag",
+]
