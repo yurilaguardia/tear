@@ -324,6 +324,225 @@ class TestFailureDb:
         assert report.runs == 20
         assert not saved_file.exists()
 
+    def test_scoped_failures_isolated_by_file_and_preserve_foreign_rows(self, tmp_path: Path):
+        # Same test_id in two different files must not replay or delete each other's failures.
+        def prop_a(x: int) -> None:
+            assert x != 42, "a bug"
+
+        def prop_b(x: int) -> None:
+            assert x != 999, "b passes"
+
+        err_a = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                prop_a,
+                test_id="test_roundtrip",
+                test_file="test_a.py",
+                seed=49,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err_a, PropertyFailureError)
+        assert err_a.minimal_args == (42,)
+
+        # File B with the same test_id passes on seed 1 (draws 98) and must NOT see 42 or delete A's row.
+        seen_b: list[int] = []
+
+        def prop_b_record(x: int) -> None:
+            seen_b.append(x)
+            prop_b(x)
+
+        rep_b = check(
+            gen.int(0, 100),
+            prop_b_record,
+            test_id="test_roundtrip",
+            test_file="test_b.py",
+            seed=1,
+            max_runs=1,
+            failure_dir=str(tmp_path),
+            env={},
+        )
+        assert rep_b.status == "passed"
+        assert 42 not in seen_b
+
+        # File A with seed 1 must still fail immediately in Phase 2 on its saved 42!
+        err_a2 = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                prop_a,
+                test_id="test_roundtrip",
+                test_file="test_a.py",
+                seed=1,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err_a2, PropertyFailureError)
+        assert err_a2.minimal_args == (42,)
+        assert err_a2.report is not None and err_a2.report.runs == 0
+
+        # Legacy row without testFile whose token carries identity.file='legacy_a.py'
+        # must not be replayed or removed by legacy_b.py.
+        err_leg = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                prop_a,
+                test_id="legacy_case",
+                test_file="legacy_a.py",
+                seed=49,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err_leg, PropertyFailureError)
+        legacy_path = tmp_path / sanitize_test_id("legacy_case")
+        legacy_row = json.loads(legacy_path.read_text(encoding="utf-8").strip())
+        legacy_row.pop("testFile", None)
+        legacy_line = json.dumps(legacy_row, separators=(",", ":"))
+        legacy_path.write_text(legacy_line + "\n", encoding="utf-8")
+
+        rep_leg_b = check(
+            gen.int(0, 100),
+            prop_b,
+            test_id="legacy_case",
+            test_file="legacy_b.py",
+            seed=1,
+            max_runs=1,
+            failure_dir=str(tmp_path),
+            env={},
+        )
+        assert rep_leg_b.status == "passed"
+        assert legacy_path.read_text(encoding="utf-8").strip() == legacy_line
+
+        # Foreign row sharing the sanitized filename keeps its testFile/describePath/extra fields verbatim.
+        shared_path = tmp_path / sanitize_test_id("parse_date")
+        foreign_line = (
+            '{"v":1,"testId":"parse::date","origin":{"property":"default","operator":"assertion",'
+            '"verdict":"assertionFailed"},"token":"'
+            + str(err_a.token)
+            + '","flaky":false,"recordedAt":"2026-01-01T00:00:00Z",'
+            '"testFile":"a.ts","describePath":"suite","extraField":123}'
+        )
+        shared_path.write_text(foreign_line + "\n", encoding="utf-8")
+
+        err_py = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                prop_a,
+                test_id="parse_date",
+                test_file="b.py",
+                seed=49,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err_py, PropertyFailureError)
+        raw_lines = shared_path.read_text(encoding="utf-8").splitlines()
+        assert foreign_line in raw_lines
+        py_rows = [json.loads(ln) for ln in raw_lines if json.loads(ln)["testId"] == "parse_date"]
+        assert len(py_rows) == 1
+        assert py_rows[0]["testFile"] == "b.py"
+
+    def test_concurrent_workers_preserve_all_saved_failures(self, tmp_path: Path):
+        n_workers = 6
+        per_worker = 5
+        total = n_workers * per_worker
+        worker_code = (
+            "import sys\n"
+            "from tear_pbt import check, gen, PropertyFailureError\n"
+            "fdir, start, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n"
+            "for i in range(start, start + count):\n"
+            "    tid = 'test_parse[' + ('+' * i) + ']'\n"
+            "    try:\n"
+            "        check(gen.int(0, 100), lambda x: (_ for _ in ()).throw(AssertionError('42')) if x == 42 else None, "
+            "test_id=tid, test_file='test_parallel.py', seed=49, max_runs=1, failure_dir=fdir, env={})\n"
+            "    except PropertyFailureError:\n"
+            "        pass\n"
+        )
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "pbt" / "python" / "src")}
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(tmp_path), str(w * per_worker + 1), str(per_worker)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for w in range(n_workers)
+        ]
+        for p in procs:
+            out, err = p.communicate(timeout=30)
+            assert p.returncode == 0, out + err
+
+        saved_file = tmp_path / sanitize_test_id("test_parse[+]")
+        assert saved_file.exists()
+        rows = [json.loads(ln) for ln in saved_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == total, f"expected {total} distinct saved failures, got {len(rows)}"
+        assert len({r["testId"] for r in rows}) == total
+
+    def test_jsonl_preserves_u2028_and_skips_invalid_utf8_row(self, tmp_path: Path):
+        def never_42(x: int) -> None:
+            if x == 42:
+                fail("bug", property="a\u2028b")
+
+        err1 = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                never_42,
+                test_id="u2028_test",
+                test_file="store.py",
+                seed=49,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err1, PropertyFailureError)
+        assert err1.minimal_args == (42,)
+
+        # Seed 1 draws 98; Phase 2 must reload the U+2028 row and fail on 42 (runs == 0).
+        err2 = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                never_42,
+                test_id="u2028_test",
+                test_file="store.py",
+                seed=1,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err2, PropertyFailureError)
+        assert err2.minimal_args == (42,)
+        assert err2.report is not None and err2.report.runs == 0
+
+        # Appending an invalid UTF-8 line must not block reading the valid row.
+        saved_file = tmp_path / sanitize_test_id("u2028_test")
+        with saved_file.open("ab") as fh:
+            fh.write(b"\xc3\n")
+
+        err3 = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                never_42,
+                test_id="u2028_test",
+                test_file="store.py",
+                seed=1,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err3, PropertyFailureError)
+        assert err3.minimal_args == (42,)
+        assert err3.report is not None and err3.report.runs == 0
+
 
 class TestReports:
     def test_format_value_full_depth_and_cycles(self):
@@ -940,3 +1159,116 @@ class TestUnrunnableProperties:
         runtime_warnings = [w for w in caught_warnings if issubclass(w.category, RuntimeWarning)]
         assert runtime_warnings == [], [str(w.message) for w in runtime_warnings]
         assert list(tmp_path.glob("*.jsonl")) == []
+
+
+class TestRegressionEdgeCases:
+    def test_options_object_merges_explicit_kwargs(self):
+        def property_fn(x: int) -> None:
+            assert x != 42, "bug"
+
+        g = gen.int(0, 100)
+        err = _caught(
+            lambda: check(
+                g,
+                property_fn,
+                test_id="options-merge-test",
+                seed=49,
+                max_runs=1,
+                failure_dir="none",
+                env={},
+            )
+        )
+        assert isinstance(err, PropertyFailureError)
+        assert err.minimal_args == (42,)
+        token = err.token
+        assert token is not None
+
+        opts = PropertyOptions(
+            test_id="options-merge-test",
+            seed=1,
+            max_runs=1,
+            failure_dir="none",
+            env={},
+        )
+        err_replay = _caught(
+            lambda: check(g, property_fn, options=opts, replay=token)
+        )
+        assert isinstance(err_replay, PropertyFailureError)
+        assert err_replay.minimal_args == (42,)
+
+        # Also verify Property.with_options and @settings merge kwargs on top of options.
+        p = prop(g, property_fn).with_options(opts, replay=token)
+        err_with_opts = _caught(lambda: p.check())
+        assert isinstance(err_with_opts, PropertyFailureError)
+        assert err_with_opts.minimal_args == (42,)
+
+        @given(g)
+        @settings(opts, replay=token)
+        def decorated_prop(x: int) -> None:
+            property_fn(x)
+
+        err_dec = _caught(lambda: decorated_prop())
+        assert isinstance(err_dec, PropertyFailureError)
+        assert err_dec.minimal_args == (42,)
+
+    def test_lone_surrogate_in_exception_message_preserves_failure(self):
+        def parse(data: bytes) -> None:
+            raise ValueError(data.decode("ascii", "surrogateescape"))
+
+        err = _caught(
+            lambda: check(gen.constant(b"\xff"), parse, seed=1, failure_dir="none", env={})
+        )
+        assert isinstance(err, PropertyFailureError)
+        assert err.token is not None and err.token.startswith("tpbt2_")
+        assert "\\udcff" in str(err)
+
+    def test_examples_do_not_shadow_installed_tear_pbt(self, tmp_path: Path):
+        fake_site = tmp_path / "site"
+        fake_pkg = fake_site / "tear_pbt"
+        fake_pkg.mkdir(parents=True)
+        (fake_pkg / "__init__.py").write_text(
+            "MARKER = 'installed-wheel'\n"
+            "class _Gen:\n"
+            "    def __getattr__(self, name):\n"
+            "        def _fn(*a, **kw):\n"
+            "            return self\n"
+            "        return _fn\n"
+            "    def map(self, fn):\n"
+            "        return self\n"
+            "gen = _Gen()\n"
+            "def given(*a, **kw):\n"
+            "    return lambda fn: fn\n"
+            "def settings(*a, **kw):\n"
+            "    return lambda fn: fn\n"
+            "def example(*a, **kw):\n"
+            "    return lambda fn: fn\n"
+            "def cover(*a, **kw):\n"
+            "    return lambda fn: fn\n"
+            "def collect(*a, **kw):\n"
+            "    pass\n"
+            "def target(*a, **kw):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        for script_name in ("test_rle.py", "test_rle_unittest.py"):
+            script_path = REPO_ROOT / "examples" / "pbt-python" / script_name
+            probe = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('ex_mod', {str(script_path)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "import tear_pbt\n"
+                "print(getattr(tear_pbt, 'MARKER', 'source-tree'))\n"
+            )
+            env = {**os.environ, "PYTHONPATH": str(fake_site)}
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout.strip() == "installed-wheel", (
+                f"{script_name} shadowed installed tear_pbt: {proc.stdout!r}"
+            )

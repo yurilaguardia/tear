@@ -218,6 +218,150 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
             self.assertNotIn("ERROR:", combined)
             self.assertFalse(failure_dir.exists() and list(failure_dir.glob("*.jsonl")))
 
+    def test_unittest_subtest_failure_shrinks_and_keeps_saved_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-subtest-") as tmp:
+            tmp_path = Path(tmp)
+            failure_dir = tmp_path / ".tear-failures"
+            test_file = tmp_path / "test_subtest_case.py"
+            test_file.write_text(
+                "import os\n"
+                "import unittest\n"
+                "from contextlib import nullcontext\n"
+                "from tear_pbt import check, gen\n"
+                "\n"
+                "class TestCodec(unittest.TestCase):\n"
+                "    def test_encode(self) -> None:\n"
+                "        def prop(x: int) -> None:\n"
+                "            group = self.subTest(x=x) if os.getenv('GROUP') else nullcontext()\n"
+                "            with group:\n"
+                "                self.assertNotEqual(x, 42)\n"
+                "        report = check(gen.int(0, 100), prop, max_runs=1)\n"
+                "        print('tear verdict:', report.status)\n",
+                encoding="utf-8",
+            )
+
+            # 1. Seed 49 draws 42 and saves the failure.
+            r1 = self._run_unittest(
+                ["test_subtest_case"],
+                cwd=tmp_path,
+                extra_env={"PBT_SEED": "49", "PBT_FAILURE_DIR": str(failure_dir)},
+            )
+            self.assertNotEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            saved_files = list(failure_dir.glob("*.jsonl"))
+            self.assertEqual(len(saved_files), 1)
+
+            # 2. GROUP=1 wraps assertion in self.subTest; must FAIL via tear_pbt and keep saved file!
+            r2 = self._run_unittest(
+                ["test_subtest_case"],
+                cwd=tmp_path,
+                extra_env={"GROUP": "1", "PBT_SEED": "1", "PBT_FAILURE_DIR": str(failure_dir)},
+            )
+            combined2 = r2.stdout + r2.stderr
+            self.assertNotEqual(r2.returncode, 0, combined2)
+            self.assertNotIn("tear verdict: passed", combined2)
+            self.assertIn("PropertyFailureError", combined2)
+            self.assertTrue(saved_files[0].exists(), "subTest failure deleted saved failure!")
+
+            # 3. Third run with GROUP=1 and seed 1 must still replay and fail!
+            r3 = self._run_unittest(
+                ["test_subtest_case"],
+                cwd=tmp_path,
+                extra_env={"GROUP": "1", "PBT_SEED": "1", "PBT_FAILURE_DIR": str(failure_dir)},
+            )
+            self.assertNotEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn("PropertyFailureError", r3.stdout + r3.stderr)
+
+    def test_unittest_discover_and_direct_script_replay_commands(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-discover-") as tmp:
+            tmp_path = Path(tmp)
+            tests_dir = tmp_path / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "rates.py").write_text("RATE = 2\n", encoding="utf-8")
+            (tests_dir / "test_order.py").write_text(
+                "import unittest\n"
+                "import rates\n"
+                "from tear_pbt import gen, given, settings\n"
+                "\n"
+                "class TestOrder(unittest.TestCase):\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(seed=1, max_runs=5)\n"
+                "    def test_price(self, x: int) -> None:\n"
+                "        self.assertEqual(rates.RATE, 3)\n"
+                "\n"
+                "if __name__ == '__main__':\n"
+                "    unittest.main()\n",
+                encoding="utf-8",
+            )
+
+            # 1. `python3 -m unittest discover -s tests`
+            disc = self._run_unittest(
+                ["discover", "-s", "tests", "-p", "test_order.py"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": "none"},
+            )
+            combined_disc = disc.stdout + disc.stderr
+            self.assertNotEqual(disc.returncode, 0, combined_disc)
+            m_disc = re.search(
+                r"Replay natively:\s+PBT_REPLAY=(\S+)\s+python3\s+-m\s+unittest\s+(.+)",
+                combined_disc,
+            )
+            self.assertIsNotNone(m_disc, f"missing replay line in:\n{combined_disc}")
+            assert m_disc is not None
+            tok_disc = m_disc.group(1)
+            args_disc = shlex.split(m_disc.group(2).strip())
+
+            replay_disc = self._run_unittest(
+                args_disc,
+                cwd=tmp_path,
+                extra_env={"PBT_REPLAY": tok_disc, "PBT_FAILURE_DIR": "none"},
+            )
+            out_replay_disc = replay_disc.stdout + replay_disc.stderr
+            self.assertNotEqual(replay_disc.returncode, 0, out_replay_disc)
+            self.assertIn("PropertyFailureError", out_replay_disc)
+            self.assertNotIn("UsageError", out_replay_disc)
+            self.assertNotIn("ModuleNotFoundError", out_replay_disc)
+            self.assertIn("Ran 1 test", out_replay_disc)
+
+            # 2. Direct script execution: `python3 tests/test_order.py`
+            env_direct = {
+                **os.environ,
+                "PYTHONPATH": str(_PBT_SRC),
+                "PBT_FAILURE_DIR": "none",
+            }
+            for k in ("PBT_REPLAY", "PBT_SEED", "PYTEST_CURRENT_TEST"):
+                env_direct.pop(k, None)
+            direct = subprocess.run(
+                [sys.executable, "tests/test_order.py"],
+                cwd=str(tmp_path),
+                env=env_direct,
+                capture_output=True,
+                text=True,
+            )
+            combined_direct = direct.stdout + direct.stderr
+            self.assertNotEqual(direct.returncode, 0, combined_direct)
+            m_direct = re.search(
+                r"Replay natively:\s+PBT_REPLAY=(\S+)\s+python3\s+(.+)",
+                combined_direct,
+            )
+            self.assertIsNotNone(m_direct, f"missing replay line in:\n{combined_direct}")
+            assert m_direct is not None
+            tok_direct = m_direct.group(1)
+            direct_args = shlex.split(m_direct.group(2).strip())
+            self.assertNotEqual(direct_args[0], "-m", combined_direct)
+
+            replay_direct = subprocess.run(
+                [sys.executable, *direct_args],
+                cwd=str(tmp_path),
+                env={**env_direct, "PBT_REPLAY": tok_direct},
+                capture_output=True,
+                text=True,
+            )
+            out_replay_direct = replay_direct.stdout + replay_direct.stderr
+            self.assertNotEqual(replay_direct.returncode, 0, out_replay_direct)
+            self.assertIn("PropertyFailureError", out_replay_direct)
+            self.assertNotIn("UsageError", out_replay_direct)
+            self.assertIn("Ran 1 test", out_replay_direct)
+
 
 if __name__ == "__main__":
     unittest.main()

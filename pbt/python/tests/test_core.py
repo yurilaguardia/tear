@@ -476,3 +476,70 @@ def test_shrink_session_and_target_archive() -> None:
         assert isinstance(prop, ArchiveProposalCandidate)
         assert prop.label == "score"
         assert len(prop.atoms) % 3 == 0
+
+
+def test_relative_dot_slash_core_lib_override_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from tear_pbt._core.lib import _find_library
+
+    core_path = get_core().path
+    assert core_path is not None
+    local_copy = tmp_path / core_path.name
+    shutil.copy2(core_path, local_copy)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TEAR_PBT_CORE_LIB", f"./{local_copy.name}")
+
+    found = _find_library()
+    assert found.is_absolute()
+    assert found == local_copy.resolve() or found == Path(str(local_copy))
+
+    loaded = load_core()
+    assert loaded.raw.tear_pbt_abi_version() == ABI_VERSION
+
+    loaded_direct = load_core(f"./{local_copy.name}")
+    assert loaded_direct.path is not None and loaded_direct.path.is_absolute()
+    assert loaded_direct.raw.tear_pbt_abi_version() == ABI_VERSION
+
+
+def test_pep517_backend_refuses_source_wheel_build(tmp_path: Path) -> None:
+    import importlib.util
+    import tomllib
+
+    pbt_dir = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((pbt_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    build_sys = pyproject.get("build-system", {})
+    assert build_sys.get("build-backend") == "_pep517"
+    assert build_sys.get("backend-path") == ["."]
+
+    backend_file = pbt_dir / "_pep517.py"
+    assert backend_file.is_file()
+    spec = importlib.util.spec_from_file_location("_tear_pbt_pep517", backend_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.build_wheel(str(tmp_path))
+    msg = str(exc_info.value)
+    assert "build_macos_arm64.py" in msg
+    assert "build_linux_x86_64.py" in msg
+
+
+def test_gitignore_ignores_linux_and_windows_native_libs() -> None:
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for rel in (
+        "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.so",
+        "pbt/python/src/tear_pbt/_core/tear_pbt_ffi.dll",
+    ):
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "check-ignore", rel],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"expected {rel} to be gitignored: {proc.stderr}"

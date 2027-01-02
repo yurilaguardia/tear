@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 import sys
 
 _HERE = Path(__file__).resolve().parent
-_PBT_SRC = _HERE.parents[1] / "pbt" / "python" / "src"
-for _p in (str(_HERE), str(_PBT_SRC)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+if importlib.util.find_spec("tear_pbt") is None:
+    _PBT_SRC = _HERE.parents[1] / "pbt" / "python" / "src"
+    if _PBT_SRC.is_dir() and str(_PBT_SRC) not in sys.path:
+        sys.path.append(str(_PBT_SRC))
 
 from tear_pbt import collect, cover, example, gen, given, settings, target
 

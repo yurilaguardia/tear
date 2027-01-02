@@ -43,7 +43,7 @@ from ._core import (
     TokenDecodeError,
     TrialReport,
 )
-from .failure_db import FailureFile, resolve_failure_dir
+from .failure_db import FailureFile, ScopedFailureFile, resolve_failure_dir
 from .gen import Gen, draw_all_args
 from .report import (
     FailureReportDetails,
@@ -265,6 +265,25 @@ def _reject_unrunnable_return(result: Any) -> None:
         )
 
 
+def _pytest_outcome_types() -> tuple[type[BaseException] | None, tuple[type[BaseException], ...]]:
+    """Resolve pytest outcome base classes lazily without importing pytest eagerly."""
+    mod = sys.modules.get("_pytest.outcomes")
+    if mod is None:
+        return None, (unittest.SkipTest,)
+    failed_cls = getattr(mod, "Failed", None)
+    skip_types: list[type[BaseException]] = [unittest.SkipTest]
+    for name in ("Skipped", "XFailed"):
+        cls = getattr(mod, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            skip_types.append(cls)
+    failed = (
+        failed_cls
+        if isinstance(failed_cls, type) and issubclass(failed_cls, BaseException)
+        else None
+    )
+    return failed, tuple(skip_types)
+
+
 def extract_failure_origin(
     exc: BaseException, default_property_id: str
 ) -> FailureOrigin:
@@ -277,7 +296,10 @@ def extract_failure_origin(
             operator=str(raw.get("operator") or "assertion"),
             verdict=str(raw.get("verdict") or "assertionFailed"),
         )
-    if isinstance(exc, AssertionError):
+    pytest_failed, _ = _pytest_outcome_types()
+    if isinstance(exc, AssertionError) or (
+        pytest_failed is not None and isinstance(exc, pytest_failed)
+    ):
         return FailureOrigin(
             property=default_property_id,
             operator="assertion",
@@ -306,39 +328,162 @@ def _quote_cmd_arg(value: str) -> str:
     return shell_quote(value)
 
 
+def _replay_command_path(file_path: str) -> str:
+    try:
+        rel = os.path.relpath(file_path, os.getcwd()).replace("\\", "/")
+    except ValueError:
+        rel = ""
+    if rel and not rel.startswith("..") and not os.path.isabs(rel):
+        return rel
+    return file_path.replace("\\", "/")
+
+
+def _parse_unittest_discover_argv() -> tuple[bool, str | None, str | None]:
+    """Return (is_discover, start_dir, top_level_dir) if invoked via `unittest discover`."""
+    argv = sys.argv
+    if len(argv) < 2:
+        return False, None, None
+    argv0 = argv[0].replace("\\", "/")
+    main_mod = sys.modules.get("__main__")
+    spec_name = getattr(getattr(main_mod, "__spec__", None), "name", None)
+    is_ut_cli = (
+        spec_name in ("unittest.__main__", "unittest")
+        or argv0.endswith("/unittest/__main__.py")
+        or argv0.endswith("/unittest.py")
+        or argv0 == "unittest/__main__.py"
+    )
+    if not is_ut_cli:
+        return False, None, None
+    # Locate the first positional argument to unittest CLI.
+    idx = 1
+    while idx < len(argv) and argv[idx].startswith("-"):
+        if argv[idx] in ("-k",):
+            idx += 2
+        else:
+            idx += 1
+    if idx >= len(argv) or argv[idx] != "discover":
+        return False, None, None
+
+    start_dir: str | None = None
+    top_level: str | None = None
+    i = idx + 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-s", "--start-directory") and i + 1 < len(argv):
+            start_dir = argv[i + 1]
+            i += 2
+        elif arg.startswith("--start-directory="):
+            start_dir = arg.split("=", 1)[1]
+            i += 1
+        elif arg.startswith("-s") and len(arg) > 2:
+            start_dir = arg[2:]
+            i += 1
+        elif arg in ("-t", "--top-level-directory") and i + 1 < len(argv):
+            top_level = argv[i + 1]
+            i += 2
+        elif arg.startswith("--top-level-directory="):
+            top_level = arg.split("=", 1)[1]
+            i += 1
+        elif arg.startswith("-t") and len(arg) > 2:
+            top_level = arg[2:]
+            i += 1
+        else:
+            i += 1
+    return True, start_dir, top_level
+
+
 def _unittest_command(tc: unittest.TestCase, test_file: str | None) -> str:
     cls_name = type(tc).__qualname__
     method_name = getattr(tc, "_testMethodName", "")
+    mod_name = type(tc).__module__
+    k_expr = f"{cls_name}.{method_name}"
+
+    if mod_name == "__main__":
+        script = test_file or (sys.argv[0] if sys.argv else "")
+        if script:
+            return f"python3 {_quote_cmd_arg(_replay_command_path(script))} {_quote_cmd_arg(k_expr)}"
+        return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
+
+    is_discover, argv_start, argv_top = _parse_unittest_discover_argv()
+
+    rel = ""
     if test_file is not None:
         try:
             rel = os.path.relpath(test_file, os.getcwd()).replace("\\", "/")
         except ValueError:
             rel = ""
-        if rel and not rel.startswith("..") and not os.path.isabs(rel):
+
+    dotted_from_cwd: str | None = None
+    if rel and not rel.startswith("..") and not os.path.isabs(rel):
+        stem = rel[:-3] if rel.endswith(".py") else rel
+        parts = stem.split("/")
+        if all(p.isidentifier() for p in parts):
+            dotted_from_cwd = ".".join(parts)
+
+    if is_discover or (test_file is not None and dotted_from_cwd != mod_name):
+        if argv_start is not None:
+            start_dir = argv_start
+        elif rel and not rel.startswith("..") and not os.path.isabs(rel):
             stem = rel[:-3] if rel.endswith(".py") else rel
-            parts = stem.split("/")
-            if all(p.isidentifier() for p in parts):
-                target_spec = ".".join(parts + [cls_name, method_name])
-                return f"python3 -m unittest {_quote_cmd_arg(target_spec)}"
-            parent = os.path.dirname(rel) or "."
-            filename = os.path.basename(rel)
-            k_expr = f"{cls_name}.{method_name}"
-            return (
-                f"python3 -m unittest discover -s {_quote_cmd_arg(parent)}"
-                f" -p {_quote_cmd_arg(filename)} -k {_quote_cmd_arg(k_expr)}"
-            )
+            path_parts = stem.split("/")
+            mod_parts = mod_name.split(".")
+            if len(path_parts) > len(mod_parts) and path_parts[-len(mod_parts) :] == mod_parts:
+                start_dir = "/".join(path_parts[: -len(mod_parts)]) or "."
+            else:
+                start_dir = os.path.dirname(rel) or "."
+        elif test_file is not None:
+            start_dir = os.path.dirname(test_file).replace("\\", "/") or "."
+        else:
+            start_dir = "."
+
+        filename = os.path.basename(test_file) if test_file is not None else "test*.py"
+        parts_cmd = [
+            "python3 -m unittest discover",
+            f"-s {_quote_cmd_arg(start_dir)}",
+        ]
+        if argv_top is not None:
+            parts_cmd.append(f"-t {_quote_cmd_arg(argv_top)}")
+        parts_cmd.append(f"-p {_quote_cmd_arg(filename)}")
+        parts_cmd.append(f"-k {_quote_cmd_arg(k_expr)}")
+        return " ".join(parts_cmd)
+
     return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
 
 
-def _find_unittest_case(self_arg: Any = None) -> unittest.TestCase | None:
-    if isinstance(self_arg, unittest.TestCase):
+def _find_unittest_case(
+    self_arg: Any = None,
+    fn: Callable[..., Any] | None = None,
+    *,
+    require_outcome: bool = False,
+) -> unittest.TestCase | None:
+    def _matches(obj: Any) -> bool:
+        if not isinstance(obj, unittest.TestCase):
+            return False
+        if require_outcome and getattr(obj, "_outcome", None) is None:
+            return False
+        return True
+
+    if _matches(self_arg):
         return self_arg
+    if fn is not None:
+        bound_self = getattr(fn, "__self__", None)
+        if _matches(bound_self):
+            return bound_self
+        closure = getattr(fn, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    continue
+                if _matches(val):
+                    return val
     frame = inspect.currentframe()
     try:
         depth = 0
-        while frame is not None and depth < 16:
+        while frame is not None and depth < 32:
             candidate = frame.f_locals.get("self")
-            if isinstance(candidate, unittest.TestCase):
+            if _matches(candidate):
                 return candidate
             frame = frame.f_back
             depth += 1
@@ -359,6 +504,62 @@ def _source_file_of(fn: Callable[..., Any]) -> str | None:
     return path
 
 
+def _strip_pytest_phase(current_test: str) -> str:
+    text = current_test.strip()
+    for suffix in (" (call)", " (setup)", " (teardown)"):
+        if text.endswith(suffix):
+            return text[: -len(suffix)].strip()
+    return text
+
+
+def _pytest_runner_prefix() -> str:
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    spec_name = getattr(spec, "name", None)
+    if spec_name in ("pytest.__main__", "pytest"):
+        return "python3 -m pytest"
+    argv0 = (sys.argv[0] if sys.argv else "").replace("\\", "/")
+    if (
+        argv0.endswith("/pytest/__main__.py")
+        or argv0.endswith("/pytest.py")
+        or argv0 == "pytest/__main__.py"
+    ):
+        return "python3 -m pytest"
+    return "pytest"
+
+
+def _pytest_command_file(fn: Callable[..., Any], file_part: str) -> str:
+    norm_part = file_part.replace("\\", "/")
+
+    def _matches_part(candidate: str | None) -> bool:
+        if not candidate or candidate.startswith("<"):
+            return False
+        norm_cand = candidate.replace("\\", "/")
+        return norm_cand == norm_part or norm_cand.endswith("/" + norm_part)
+
+    matched: str | None = None
+    src = _source_file_of(fn)
+    if _matches_part(src):
+        matched = src
+    else:
+        frame = inspect.currentframe()
+        try:
+            depth = 0
+            while frame is not None and depth < 32:
+                cand = frame.f_code.co_filename
+                if _matches_part(cand):
+                    matched = cand
+                    break
+                frame = frame.f_back
+                depth += 1
+        finally:
+            del frame
+
+    if matched is not None:
+        return _replay_command_path(matched)
+    return norm_part
+
+
 def _detect_runner_defaults(
     fn: Callable[..., Any],
     self_arg: Any = None,
@@ -367,24 +568,27 @@ def _detect_runner_defaults(
 ) -> PropertyOptions:
     pytest_current = os.environ.get("PYTEST_CURRENT_TEST") if use_ambient_env else None
     if pytest_current:
-        nodeid = pytest_current.split(" (", 1)[0].strip()
+        nodeid = _strip_pytest_phase(pytest_current)
+        prefix = _pytest_runner_prefix()
         if "::" in nodeid:
             file_part, rest = nodeid.split("::", 1)
+            cmd_file = _pytest_command_file(fn, file_part)
+            cmd_nodeid = f"{cmd_file}::{rest}"
             return PropertyOptions(
                 name=rest,
                 test_id=rest,
                 test_file=file_part,
                 title=rest,
-                test_command=f"pytest {_quote_cmd_arg(nodeid)}",
+                test_command=f"{prefix} {_quote_cmd_arg(cmd_nodeid)}",
             )
         return PropertyOptions(
             name=nodeid,
             test_id=nodeid,
             title=nodeid,
-            test_command=f"pytest {_quote_cmd_arg(nodeid)}",
+            test_command=f"{prefix} {_quote_cmd_arg(nodeid)}",
         )
 
-    tc = _find_unittest_case(self_arg) if use_ambient_env else None
+    tc = _find_unittest_case(self_arg, fn) if use_ambient_env else None
     if tc is not None:
         tc_id = tc.id()
         src_file = _source_file_of(type(tc)) or _source_file_of(fn)
@@ -440,12 +644,15 @@ class _PropertyDriver:
         spec: _PropertySpec,
         cfg: ResolvedRunConfig,
         coverage: list[tuple[str, float]],
+        unittest_case: unittest.TestCase | None = None,
     ) -> None:
         self._spec = spec
         self._cfg = cfg
-        self._file = FailureFile(
+        raw_file = FailureFile(
             cfg.test_id, resolve_failure_dir(cfg.failure_dir, cfg.env_failure_dir)
         )
+        self._file = ScopedFailureFile(raw_file, cfg.test_id, cfg.test_file)
+        self._unittest_case = unittest_case
         self._kept: list[tuple[tuple[Any, ...], ChoiceSource | None, BaseException]] = []
         self._usage_error: BaseException | None = None
         self._drawn_failures = 0
@@ -507,6 +714,8 @@ class _PropertyDriver:
         __tracebackhide__ = True
         started_ms = self._elapsed_ms()
         src: ChoiceSource | None = None
+        pytest_failed, skip_types = _pytest_outcome_types()
+        is_post_failure_replay = self._drawn_failures > 0 and isinstance(case, ReplayTrial)
         if isinstance(case, ExampleTrial):
             args = self._spec.examples[case.index].args
             call_args = _copy_args(args)
@@ -529,7 +738,10 @@ class _PropertyDriver:
             except DataTooLarge:
                 self._report_trial(run, src, None, OutcomeTooLarge(), started_ms)
                 return
-            except unittest.SkipTest:
+            except skip_types:
+                if is_post_failure_replay:
+                    self._report_trial(run, src, None, OutcomeFiltered(), started_ms)
+                    return
                 raise
             except Exception as exc:
                 if self._drawn_failures > 1:
@@ -547,6 +759,19 @@ class _PropertyDriver:
 
         cx = TrialContext()
         token = _AMBIENT_CONTEXT.set(cx)
+        outcome_obj = (
+            getattr(self._unittest_case, "_outcome", None)
+            if self._unittest_case is not None
+            else None
+        )
+        prev_subtests = None
+        if outcome_obj is not None and hasattr(outcome_obj, "result_supports_subtests"):
+            prev_subtests = outcome_obj.result_supports_subtests
+            outcome_obj.result_supports_subtests = False
+
+        fail_types: tuple[type[BaseException], ...] = (
+            (Exception, pytest_failed) if pytest_failed is not None else (Exception,)
+        )
         try:
             result = self._spec.fn(*call_args)
             _reject_unrunnable_return(result)
@@ -555,9 +780,12 @@ class _PropertyDriver:
         except UsageError as exc:
             self._usage_error = exc
             outcome = OutcomeUsage(_error_message(exc))
-        except unittest.SkipTest:
-            raise
-        except Exception as exc:
+        except skip_types:
+            if is_post_failure_replay:
+                outcome = OutcomeRejected()
+            else:
+                raise
+        except fail_types as exc:
             if src is not None:
                 self._drawn_failures += 1
             handle = len(self._kept)
@@ -570,6 +798,8 @@ class _PropertyDriver:
         else:
             outcome = OutcomePassed()
         finally:
+            if outcome_obj is not None and prev_subtests is not None:
+                outcome_obj.result_supports_subtests = prev_subtests
             _AMBIENT_CONTEXT.reset(token)
 
         self._report_trial(run, src, cx, outcome, started_ms)
@@ -748,6 +978,16 @@ def _build_options(**kwargs: Any) -> PropertyOptions:
     )
 
 
+def _resolve_call_options(
+    options: PropertyOptions | None, kwargs: dict[str, Any]
+) -> PropertyOptions:
+    if options is None:
+        return _build_options(**kwargs)
+    if not kwargs:
+        return options
+    return merge_options(options, _build_options(**kwargs))
+
+
 class Property:
     def __init__(
         self,
@@ -805,7 +1045,7 @@ class Property:
         )
 
     def with_options(self, options: PropertyOptions | None = None, **kwargs: Any) -> Property:
-        override = options if options is not None else _build_options(**kwargs)
+        override = _resolve_call_options(options, kwargs)
         if override.cover is not None:
             validate_coverage(override.cover)
         return Property(
@@ -820,11 +1060,12 @@ class Property:
         options: PropertyOptions | None = None,
         *,
         _runner_defaults: PropertyOptions | None = None,
+        _unittest_case: unittest.TestCase | None = None,
         **kwargs: Any,
     ) -> RunReport:
         __tracebackhide__ = True
         _validate_property_callable(self._fn)
-        call_opts = options if options is not None else _build_options(**kwargs)
+        call_opts = _resolve_call_options(options, kwargs)
         user_opts = merge_options(self._options, call_opts)
         defaults = (
             _runner_defaults
@@ -842,13 +1083,18 @@ class Property:
         if cfg.replay_token is not None and cfg.replay_from_env:
             claim_replay_token(cfg.replay_token, cfg.test_id, cfg.test_file)
         coverage = validate_coverage(merged.cover)
+        active_tc = (
+            _unittest_case
+            if _unittest_case is not None
+            else _find_unittest_case(fn=self._fn, require_outcome=True)
+        )
         spec = _PropertySpec(
             gens=self._gens,
             fn=self._fn,
             examples=self._examples,
             base_options=merged,
         )
-        return _PropertyDriver(spec, cfg, coverage).run()
+        return _PropertyDriver(spec, cfg, coverage, unittest_case=active_tc).run()
 
     run = check
 
@@ -901,7 +1147,7 @@ def cover(label: str, min_percent: int | float) -> Callable[[Any], Any]:
 
 
 def settings(options: PropertyOptions | None = None, **kwargs: Any) -> Callable[[Any], Any]:
-    opts = options if options is not None else _build_options(**kwargs)
+    opts = _resolve_call_options(options, kwargs)
     if opts.cover is not None:
         validate_coverage(opts.cover)
 
@@ -987,7 +1233,11 @@ def _make_decorated_test(
 
         pinned = _build_pinned(meta)
         self_arg = outer_args[0] if outer_args else None
-        runner_defaults = _detect_runner_defaults(fn, self_arg=self_arg)
+        runner_defaults = _detect_runner_defaults(
+            fn,
+            self_arg=self_arg,
+            use_ambient_env=merged_opts.env is None,
+        )
 
         n_pos = len(pos_gens)
 
@@ -1011,7 +1261,16 @@ def _make_decorated_test(
             examples=pinned,
             options=merged_opts,
         )
-        wrapper.last_report = prop.check(_runner_defaults=runner_defaults)
+        active_tc = (
+            self_arg
+            if isinstance(self_arg, unittest.TestCase)
+            and getattr(self_arg, "_outcome", None) is not None
+            else None
+        )
+        wrapper.last_report = prop.check(
+            _runner_defaults=runner_defaults,
+            _unittest_case=active_tc,
+        )
 
     inner_meta = getattr(fn, _META_ATTR, None)
     if inner_meta is not None:

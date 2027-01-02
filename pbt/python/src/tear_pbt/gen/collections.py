@@ -12,6 +12,20 @@ T = TypeVar("T")
 K = TypeVar("K")
 V = TypeVar("V")
 
+_NAN_KEY = object()
+
+
+def _python_container_key(val: Any) -> Hashable:
+    """Deduplication key matching Python set/dict equality while canonicalizing NaN."""
+    if isinstance(val, float) and math.isnan(val):
+        return _NAN_KEY
+    if type(val) is tuple:
+        return tuple(_python_container_key(x) for x in val)
+    if type(val) is frozenset:
+        return frozenset(_python_container_key(x) for x in val)
+    hash(val)
+    return val
+
 
 def resolve_bounds(
     min_len: int = 0,
@@ -183,7 +197,7 @@ def set_(elem: Gen[T], min_len: int = 0, max_len: int | None = None) -> Gen[set[
     lo, hi = resolve_bounds(min_len, max_len, default_max=32)
 
     def _draw(src: ChoiceSource) -> set[T]:
-        items = draw_collection_elements(src, lo, hi, elem.draw, canonical_value_key)
+        items = draw_collection_elements(src, lo, hi, elem.draw, _python_container_key)
         return set(items)
 
     return Gen(_draw)
@@ -220,7 +234,7 @@ def dict_(
             lo,
             hi,
             _draw_pair,
-            lambda kv: canonical_value_key(kv[0]),
+            lambda kv: _python_container_key(kv[0]),
         )
         return dict(pairs)
 

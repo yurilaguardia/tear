@@ -28,7 +28,7 @@ def _host_lib_name() -> str:
 def _find_library() -> Path:
     override = os.environ.get("TEAR_PBT_CORE_LIB")
     if override:
-        path = Path(override)
+        path = Path(os.path.abspath(override))
         if not path.is_file():
             raise CoreError(f"TEAR_PBT_CORE_LIB points to a missing file: {path}")
         return path
@@ -248,7 +248,7 @@ _CORE: CoreLib | None = None
 
 
 def load_core(path: str | os.PathLike[str] | None = None, *, expected_abi: int = ABI_VERSION) -> CoreLib:
-    lib_path = Path(path) if path is not None else _find_library()
+    lib_path = Path(os.path.abspath(os.fspath(path))) if path is not None else _find_library()
     try:
         cdll = ctypes.CDLL(str(lib_path))
     except OSError as exc:

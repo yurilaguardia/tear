@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Literal
 
-from .codec import Reader, Writer
+from .codec import Reader, Writer, sanitize_utf8
 from .lib import CoreLib, get_core
 from .types import (
     HEALTH_CHECKS,
@@ -154,9 +154,9 @@ class PropertyRun:
         assert_u64(config.seed, "config.seed")
 
         w = Writer()
-        w.str(config.test_id)
-        w.opt_str(config.test_file)
-        w.str(p.name)
+        w.str(sanitize_utf8(config.test_id))
+        w.opt_str(None if config.test_file is None else sanitize_utf8(config.test_file))
+        w.str(sanitize_utf8(p.name))
         w.u32(p.max_runs)
         w.u32(p.target_steps)
         w.u32(p.max_shrink_trials)
@@ -258,9 +258,13 @@ class PropertyRun:
         elif isinstance(outcome, OutcomeRejected):
             w.u8(1)
         elif isinstance(outcome, OutcomeUsage):
-            w.u8(2).str(outcome.message)
+            w.u8(2).str(sanitize_utf8(outcome.message))
         elif isinstance(outcome, OutcomeFailed):
-            w.u8(3).origin(outcome.origin).str(outcome.message).u32(outcome.value)
+            w.u8(3)
+            w.str(sanitize_utf8(outcome.origin.property))
+            w.str(sanitize_utf8(outcome.origin.operator))
+            w.str(sanitize_utf8(outcome.origin.verdict))
+            w.str(sanitize_utf8(outcome.message)).u32(outcome.value)
         elif isinstance(outcome, OutcomeFiltered):
             w.u8(4)
         elif isinstance(outcome, OutcomeTooLarge):
@@ -271,13 +275,13 @@ class PropertyRun:
         w.spans(trial.spans)
         w.count(len(trial.labels))
         for label in trial.labels:
-            w.str(label)
+            w.str(sanitize_utf8(label))
         w.count(len(trial.events))
         for category, tag in trial.events:
-            w.str(category).str(tag)
+            w.str(sanitize_utf8(category)).str(sanitize_utf8(tag))
         w.count(len(trial.targets))
         for label, score in trial.targets:
-            w.str(label).f64(score)
+            w.str(sanitize_utf8(label)).f64(score)
         w.u64(max(0, int(trial.started_ms)))
         w.u64(max(0, int(trial.ended_ms)))
 
@@ -297,7 +301,7 @@ class PropertyRun:
         self._report_msg(w)
 
     def report_saved(self, path: str | None) -> None:
-        self._report_msg(Writer().opt_str(path))
+        self._report_msg(Writer().opt_str(None if path is None else sanitize_utf8(path)))
 
     def report_timestamp(self, iso: str) -> None:
         self._report_msg(Writer().str(iso))
