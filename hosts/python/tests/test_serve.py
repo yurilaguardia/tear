@@ -2253,3 +2253,197 @@ def test_multi_host_round_and_multi_reply_unmasked_beats_masked() -> None:
     assert bs_replies[1].failure.name == "state"
     assert bs_replies[1].failure.known_bug is False
 
+
+def test_startup_rollback_close_error_and_recorded_send_beat_masked_bug() -> None:
+    """Startup rollback close errors and recorded invalid sends beat masked known_bug failures."""
+    from decimal import Decimal
+
+    from tear_host import known_bug
+
+    # 1. Startup rollback: masked known_bug in second host's open OR boot check(step=0)
+    #    must not hide an unmasked error raised by the first host's close().
+    class _FailingCloseHost(Host[dict[str, bool], str, str, None]):
+        def __init__(self, *, fail_close: bool) -> None:
+            self._fail_close = fail_close
+
+        def open(self, ctx: HostCtx) -> dict[str, bool]:
+            return {"closed": False}
+
+        def act(self, app: dict[str, bool], action: str, ctx: HostCtx) -> str:
+            return "ok"
+
+        def close(self, app: dict[str, bool], ctx: HostCtx) -> None:
+            app["closed"] = True
+            if self._fail_close:
+                raise RuntimeError("FOREIGN KEY constraint failed")
+
+    class _SecondOpenHost(Host[None, str, str, None]):
+        def __init__(self, *, raise_kind: str | None) -> None:
+            self._raise_kind = raise_kind
+
+        def open(self, ctx: HostCtx) -> None:
+            if self._raise_kind == "masked":
+                known_bug("unavailable")
+            if self._raise_kind == "unmasked":
+                expect_eq("startup-real", 0, 1)
+            return None
+
+        def act(self, app: None, action: str, ctx: HostCtx) -> str:
+            return "ok"
+
+    class _RollbackTest(Test[None, str]):
+        def __init__(
+            self,
+            *,
+            fail_close: bool,
+            second_open: str | None = None,
+            boot_masked: bool = False,
+        ) -> None:
+            self._fail_close = fail_close
+            self._second_open = second_open
+            self._boot_masked = boot_masked
+
+        def info(self) -> TestInfo:
+            return TestInfo(id="rollback-mask", hosts=["orders", "accounts"])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {
+                "orders": _FailingCloseHost(fail_close=self._fail_close),
+                "accounts": _SecondOpenHost(raise_kind=self._second_open),
+            }
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("read")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("orders", action)
+
+        def check(self, w: World[None]) -> None:
+            if self._boot_masked and w.step == 0:
+                known_bug("unavailable")
+
+    # 1a. Masked known_bug in second host's open + unmasked close failure -> unmasked close failure wins.
+    r_open = _run_requests(
+        _RollbackTest(fail_close=True, second_open="masked"),
+        [(1, _open_req())],
+    )
+    assert r_open[0].ok is False and r_open[0].error is not None
+    assert r_open[0].error.kind is ErrorKind.DEFECT
+    assert "FOREIGN KEY constraint failed" in r_open[0].error.message
+
+    # 1b. Masked known_bug in boot check(step=0) + unmasked close failure -> unmasked close failure wins.
+    r_boot = _run_requests(
+        _RollbackTest(fail_close=True, boot_masked=True),
+        [(1, _open_req())],
+    )
+    assert r_boot[0].ok is False and r_boot[0].error is not None
+    assert r_boot[0].error.kind is ErrorKind.DEFECT
+    assert "FOREIGN KEY constraint failed" in r_boot[0].error.message
+
+    # 1c. Unmasked startup failure + unmasked close failure -> earlier unmasked startup failure wins.
+    r_unmasked = _run_requests(
+        _RollbackTest(fail_close=True, second_open="unmasked"),
+        [(1, _open_req())],
+    )
+    assert r_unmasked[0].ok is False and r_unmasked[0].failure is not None
+    assert r_unmasked[0].failure.name == "startup-real"
+    assert r_unmasked[0].failure.known_bug is False
+
+    # 1d. Masked boot known_bug + clean close -> masked known_bug is preserved.
+    r_clean = _run_requests(
+        _RollbackTest(fail_close=False, boot_masked=True),
+        [(1, _open_req())],
+    )
+    assert r_clean[0].ok is False and r_clean[0].failure is not None
+    assert r_clean[0].failure.name == "unavailable"
+    assert r_clean[0].failure.known_bug is True
+
+    # 2. Recorded invalid send (non-JSON Decimal or unknown host) before masked known_bug
+    #    in both single act and multi-action round -> unmasked recorded error wins.
+    class _OkStore(Host[None, Any, str, None]):
+        def open(self, ctx: HostCtx) -> None:
+            return None
+
+        def act(self, app: None, action: Any, ctx: HostCtx) -> str:
+            return "ok"
+
+    class _RecordedSendTest(Test[int, str]):
+        def __init__(self, *, mode: str) -> None:
+            self._mode = mode
+
+        def info(self) -> TestInfo:
+            return TestInfo(
+                id="recorded-send",
+                hosts=["store"],
+                concurrency=2 if self._mode == "round-decimal" else None,
+            )
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"store": _OkStore()}
+
+        def state(self) -> int:
+            return 0
+
+        def choices(self, w: World[int]) -> list[Choice[str]]:
+            return [Choice.exact("charge")]
+
+        def act(self, w: World[int], action: str) -> None:
+            w.state += 1
+            if self._mode == "round-decimal":
+                if w.state == 2:
+                    known_bug("double-charge")
+                w.send("store", {"amount": Decimal("2.50")})
+            elif self._mode == "act-decimal":
+                w.send("store", {"amount": Decimal("2.50")})
+                known_bug("double-charge")
+            elif self._mode == "act-unknown-host":
+                w.send("missing-host", "charge")
+                known_bug("double-charge")
+
+    sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+    r_round_dec = _run_requests(
+        _RecordedSendTest(mode="round-decimal"),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="charge", schedules=sched2)),
+            (3, ActRequest(node="main", now_ns=1_000, action="charge", schedules=sched2)),
+            (4, CloseRequest()),
+        ],
+    )
+    assert r_round_dec[0].ok is True
+    assert r_round_dec[1].ok is False and r_round_dec[1].failure is not None
+    assert r_round_dec[1].failure.known_bug is False
+    assert "Decimal" in r_round_dec[1].failure.message
+
+    r_act_dec = _run_requests(
+        _RecordedSendTest(mode="act-decimal"),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="charge")),
+            (3, CloseRequest()),
+        ],
+    )
+    assert r_act_dec[0].ok is True
+    assert r_act_dec[1].ok is False and r_act_dec[1].failure is not None
+    assert r_act_dec[1].failure.known_bug is False
+    assert "Decimal" in r_act_dec[1].failure.message
+
+    r_act_host = _run_requests(
+        _RecordedSendTest(mode="act-unknown-host"),
+        [
+            (1, _open_req()),
+            (2, ActRequest(node="main", now_ns=1_000, action="charge")),
+            (3, CloseRequest()),
+        ],
+    )
+    assert r_act_host[0].ok is True
+    assert r_act_host[1].ok is False
+    assert r_act_host[1].failure is None or r_act_host[1].failure.known_bug is False
+    msg_host = (
+        r_act_host[1].failure.message
+        if r_act_host[1].failure is not None
+        else (r_act_host[1].error.message if r_act_host[1].error is not None else "")
+    )
+    assert "missing-host" in msg_host
+
+

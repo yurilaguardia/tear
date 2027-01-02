@@ -312,9 +312,16 @@ class _Trial:
             self._settle_hosts()
             self._observe_hosts()
             self._run_check(step=0)
-        except BaseException:
-            self.close()
+        except (KeyboardInterrupt, SystemExit):
+            self._close_collect()
             raise
+        except BaseException as exc:
+            close_errors = self._close_collect()
+            primary = pick_primary_error([exc, *close_errors])
+            assert primary is not None
+            if primary is exc:
+                raise
+            raise primary from exc
 
     def _ensure_runner(self) -> asyncio.Runner:
         if self._runner is None:
@@ -573,6 +580,17 @@ class _Trial:
             return self._snapshots.get(self._entries[0][0], None)
         return dict(self._snapshots)
 
+    def _check_raised_and_recorded(self, raised: BaseException | None) -> None:
+        rec_err = self._recorder.take_error()
+        errs: list[BaseException] = []
+        if raised is not None:
+            errs.append(raised)
+        if rec_err is not None:
+            errs.append(TestFailure(rec_err))
+        primary = pick_primary_error(errs)
+        if primary is not None:
+            raise primary
+
     def _run_check(self, step: int) -> None:
         self._recorder.begin_check()
         world, has_copy = self._make_readonly_world(step, "check")
@@ -593,16 +611,7 @@ class _Trial:
             raise HostError.defect(defect)
         if has_copy and not _state_equals(self._state, world._state):
             raise HostError.defect("check is read-only")
-        rec_err = self._recorder.take_error()
-        if raised is not None or rec_err is not None:
-            errs: list[BaseException] = []
-            if raised is not None:
-                errs.append(raised)
-            if rec_err is not None:
-                errs.append(TestFailure(rec_err))
-            primary = pick_primary_error(errs)
-            assert primary is not None
-            raise primary
+        self._check_raised_and_recorded(raised)
         self._check_labels = list(self._recorder.labels)
 
     def _perform_host_act(self, host_name: str, action: JsonValue) -> JsonValue:
@@ -688,12 +697,7 @@ class _Trial:
         defect = self._recorder.take_defect()
         if defect is not None:
             raise HostError.defect(defect)
-        if raised is not None:
-            self._recorder.take_error()
-            raise raised
-        err = self._recorder.take_error()
-        if err is not None:
-            raise TestFailure(err)
+        self._check_raised_and_recorded(raised)
 
         recorded = list(self._recorder.commands)
         self._recorder.commands.clear()
@@ -745,12 +749,7 @@ class _Trial:
         defect = self._recorder.take_defect()
         if defect is not None:
             raise HostError.defect(defect)
-        if raised is not None:
-            self._recorder.take_error()
-            raise raised
-        err = self._recorder.take_error()
-        if err is not None:
-            raise TestFailure(err)
+        self._check_raised_and_recorded(raised)
 
         recorded = list(self._recorder.commands)
         self._recorder.commands.clear()
@@ -917,7 +916,7 @@ class _Trial:
                 earliest = timer
         return earliest
 
-    def close(self, *, raise_error: bool = False) -> None:
+    def _close_collect(self) -> list[BaseException]:
         errors: list[BaseException] = []
         try:
             for host_name, host_impl in reversed(self._entries):
@@ -945,6 +944,10 @@ class _Trial:
                 except (Exception, asyncio.CancelledError) as exc:
                     errors.append(exc)
                 errors.extend(self._take_loop_errors())
+        return errors
+
+    def close(self, *, raise_error: bool = False) -> None:
+        errors = self._close_collect()
         if raise_error:
             primary = pick_primary_error(errors)
             if primary is not None:
