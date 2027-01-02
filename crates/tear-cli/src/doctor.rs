@@ -470,11 +470,15 @@ fn read_probe_output(mut file: std::fs::File) -> Vec<u8> {
     buf
 }
 
-fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> Probe {
-    let stdout = tempfile::tempfile().ok()?;
-    let stderr = tempfile::tempfile().ok()?;
-    let stdout_child = stdout.try_clone().ok()?;
-    let stderr_child = stderr.try_clone().ok()?;
+pub(crate) fn run_with_timeout(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
+    let stdout_child = stdout.try_clone()?;
+    let stderr_child = stderr.try_clone()?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -485,21 +489,31 @@ fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> 
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().ok()?;
+    let mut child = cmd.spawn()?;
+    let Some(status) = wait_probe_child(&mut child, Instant::now() + timeout) else {
+        return Ok(None);
+    };
+    Ok(Some(std::process::Output {
+        status,
+        stdout: read_probe_output(stdout),
+        stderr: read_probe_output(stderr),
+    }))
+}
 
-    let deadline = Instant::now() + timeout;
-    let status = wait_probe_child(&mut child, deadline)?;
-
-    if !status.success() {
+fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> Probe {
+    let out = run_with_timeout(program, args, timeout).ok()??;
+    if !out.status.success() {
         return None;
     }
     // `xcrun simctl help` only proves the subcommand exists; it has no version to report.
     if tool_name == "simctl" {
         return Some(None);
     }
-    let stdout = read_probe_output(stdout);
-    let stderr = read_probe_output(stderr);
-    let text = if stdout.is_empty() { stderr } else { stdout };
+    let text = if out.stdout.is_empty() {
+        out.stderr
+    } else {
+        out.stdout
+    };
     String::from_utf8_lossy(&text)
         .lines()
         .map(str::trim)

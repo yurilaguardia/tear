@@ -549,6 +549,133 @@ fn rule2_unusable_python_shim_skips_discovered_python() {
 }
 
 #[test]
+fn rule2_hanging_python_setup_times_out_and_cleans_up() {
+    let (p, bin, tmp) = (Project::new(), tear_bin(), tempfile::tempdir().unwrap());
+    let sentinel = p.path().join("started.txt");
+    p.install("counter.tear.ts", fixtures::COUNTER);
+    p.install(
+        "counter.tear.py",
+        &format!(
+            "from pathlib import Path\nPath({:?}).write_text('x')\n{PY_COUNTER}",
+            sentinel.to_string_lossy()
+        ),
+    );
+    let shim_dir = tmp.path().join("shims");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let real_bun = String::from_utf8(
+        Command::new("which")
+            .arg(support::bun())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    symlink(real_bun.trim(), shim_dir.join("bun")).unwrap();
+
+    let wait_gone = |pid_file: &Path| {
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let pid = pid.trim();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "process {pid} still alive"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    let sleep_bin =
+        String::from_utf8(Command::new("which").arg("sleep").output().unwrap().stdout).unwrap();
+    let sleep_bin = sleep_bin.trim();
+
+    // Case A: python3 hangs and has a sleeping child; both must be killed at timeout.
+    let (py_pid, child_pid) = (tmp.path().join("py.pid"), tmp.path().join("child.pid"));
+    let shim_py = shim_dir.join("python3");
+    std::fs::write(
+        &shim_py,
+        format!(
+            "#!/bin/sh\necho $$ > {:?}\n{sleep_bin} 10 &\necho $! > {:?}\nwait\n",
+            py_pid, child_pid
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [
+        ("PATH", shim_dir.as_os_str()),
+        ("TEAR_CALL_TIMEOUT_MS", OsStr::new("1000")),
+    ];
+
+    let started = std::time::Instant::now();
+    let rep = run_json(&bin, p.path(), &["test", "--runs", "1"], &env, 0);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(rep["testId"], "counter-ts");
+    assert_eq!(rep["status"], "pass");
+    assert_eq!(rep["skipped"][0]["target"], "counter.tear.py");
+    let reason = rep["skipped"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("timed out after 1 second"), "{reason}");
+    assert!(!sentinel.exists());
+    wait_gone(&py_pid);
+    wait_gone(&child_pid);
+
+    let human = run(&bin, p.path(), &["test", "--runs", "1"], &env);
+    assert_eq!(human.status.code(), Some(0));
+    let out = said(&human);
+    assert!(
+        out.contains("skipped Python tests:")
+            && out.contains("counter.tear.py")
+            && out.contains("timed out"),
+        "{out}"
+    );
+    wait_gone(&py_pid);
+    wait_gone(&child_pid);
+
+    let py_only = Project::new();
+    py_only.install("only/counter.tear.py", PY_COUNTER);
+    let only_err = run(&bin, py_only.path(), &["test", "only"], &env);
+    assert_eq!(only_err.status.code(), Some(3));
+    assert!(
+        said(&only_err).contains("only/counter.tear.py") && said(&only_err).contains("timed out")
+    );
+    wait_gone(&py_pid);
+    wait_gone(&child_pid);
+
+    // Case B: python3 exits immediately, but a child keeps stdout/stderr open.
+    let holder_pid = tmp.path().join("holder.pid");
+    std::fs::write(
+        &shim_py,
+        format!(
+            "#!/bin/sh\n{sleep_bin} 10 &\necho $! > {:?}\necho 'shim exited' >&2\nexit 1\n",
+            holder_pid
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let rep_b = run_json(&bin, p.path(), &["test", "--runs", "1"], &env, 0);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(rep_b["testId"], "counter-ts");
+    assert_eq!(rep_b["skipped"][0]["target"], "counter.tear.py");
+    assert!(rep_b["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("shim exited"));
+    wait_gone(&holder_pid);
+}
+
+#[test]
 fn rule3_row1_tear_python() {
     let (p, tmp) = (Project::new(), tempfile::tempdir().unwrap());
     p.install("env.tear.py", PY_COUNTER);

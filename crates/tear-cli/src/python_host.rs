@@ -4,8 +4,8 @@
 use crate::output::{strip_verbatim_prefix, CliError, CliResult};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use tear_run::HostCommand;
+use std::time::Duration;
+use tear_run::{default_call_timeout, HostCommand};
 
 const PY_NAMES: &[&str] = if cfg!(windows) {
     &["python.exe", "python3.exe"]
@@ -61,13 +61,16 @@ fn display_python_path_in(path: &Path, cwd: Option<&Path>) -> String {
 /// Probes once whether Python + `tear_host` are available for discovered Python tests.
 pub fn check_python_setup() -> Result<PathBuf, String> {
     let py = resolve_python().map_err(|e| e.message)?;
-    let out = Command::new(&py)
-        .args(["-c", "import tear_host"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("can't run Python ({}): {e}", py.display()))?;
+    let timeout = default_call_timeout();
+    let Some(out) = crate::doctor::run_with_timeout(&py, &["-c", "import tear_host"], timeout)
+        .map_err(|e| format!("can't run Python ({}): {e}", py.display()))?
+    else {
+        return Err(format!(
+            "Python ({}) setup check timed out after {}",
+            py.display(),
+            format_setup_timeout(timeout)
+        ));
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if is_missing_tear_host(&stderr) {
@@ -90,6 +93,15 @@ pub fn check_python_setup() -> Result<PathBuf, String> {
         });
     }
     Ok(py)
+}
+
+fn format_setup_timeout(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        let s = d.as_secs();
+        format!("{s} second{}", if s == 1 { "" } else { "s" })
+    } else {
+        format!("{} ms", d.as_millis())
+    }
 }
 
 pub fn validate_utf8_path(path: &Path) -> CliResult<&str> {
@@ -403,6 +415,8 @@ mod tests {
             .describe_error("host exited with exit status: 0 before replying".into())
             .message
             .contains("serve_tests"));
+        assert_eq!(format_setup_timeout(Duration::from_secs(10)), "10 seconds");
+        assert_eq!(format_setup_timeout(Duration::from_millis(250)), "250 ms");
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
