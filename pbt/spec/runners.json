@@ -52,6 +52,18 @@
         "TearPBTConformance"
       ],
       "cwd": "."
+    },
+    {
+      "id": "python",
+      "language": "python",
+      "description": "tear-pbt Python binding over tear-pbt-core",
+      "entryExistsPath": "pbt/python/src/tear_pbt/conformance/cli.py",
+      "command": [
+        "python3",
+        "-B",
+        "pbt/python/src/tear_pbt/conformance/cli.py"
+      ],
+      "cwd": "."
     }
   ]
 }

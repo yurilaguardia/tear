@@ -304,7 +304,7 @@ fn errors_are_human_on_stderr_and_exit_3() {
 
 #[test]
 fn pbt_verify_refuses_a_mistyped_runner_or_family_as_a_usage_error() {
-    let runners = "expected python-reference, typescript, rust, or swift\n";
+    let runners = "expected python-reference, typescript, rust, swift, or python\n";
     let families = "expected prng, generators, tokens, targeting, shrinking, or loop\n";
     // An empty value is a typo too, even next to a valid filter for the other flag.
     let cases: [(&[&str], String); 4] = [
