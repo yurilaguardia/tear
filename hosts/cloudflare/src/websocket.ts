@@ -1,16 +1,25 @@
 /**
  * WebSockets & platform globals on the Cloudflare platform: `WebSocketPair`,
  * `WebSocketRequestResponsePair`, `new Response(null, { status: 101, webSocket })`, `caches`,
- * and the socket objects a Durable Object accepts with the hibernation API (`ctx.acceptWebSocket`).
+ * `crypto.subtle.timingSafeEqual`, and the socket objects a Durable Object accepts with the
+ * hibernation API (`ctx.acceptWebSocket`).
  */
 import type { Body } from "@tear/host/system";
 import { bufferBytes } from "./buffers.ts";
+import { installTimingSafeEqual } from "./timing-safe-equal.ts";
 import { bytesOf, forgetRefusals } from "./wire.ts";
 
 export const READY_CONNECTING = 0;
 export const READY_OPEN = 1;
 export const READY_CLOSING = 2;
 export const READY_CLOSED = 3;
+/** workerd's second names for them, which Bun's `WebSocket` lacks. */
+const READY_STATES = {
+  READY_STATE_CONNECTING: READY_CONNECTING,
+  READY_STATE_OPEN: READY_OPEN,
+  READY_STATE_CLOSING: READY_CLOSING,
+  READY_STATE_CLOSED: READY_CLOSED,
+};
 
 /** Where a bound socket's frames go. */
 export interface SocketSink {
@@ -30,7 +39,7 @@ function frame(data: string | ArrayBuffer | ArrayBufferView): Body {
 export type BinaryType = "arraybuffer" | "blob";
 
 /** What a new socket starts with: the open trial's Worker decides (`installPlatformGlobals`). */
-const NEWEST = { binaryType: "blob" as BinaryType, halfOpen: false };
+const NEWEST = { binaryType: "blob" as BinaryType, halfOpen: false, throwStops: false };
 let defaults = NEWEST;
 
 /** An incoming frame: text, or an `ArrayBuffer`. */
@@ -68,6 +77,9 @@ export class WebSocketRequestResponsePair {
   }
 }
 
+/** The native methods, whatever the app's socket says. */
+const native = EventTarget.prototype;
+
 /** A listener as `addEventListener` takes it (there is no DOM lib here, so the pair is spelled out). */
 type SocketListener = EventListener | EventListenerObject;
 
@@ -83,13 +95,21 @@ interface RegisteredListener {
   live: boolean;
 }
 
-/** One end of a WebSocket. */
-export class TearWebSocket extends EventTarget {
+function defineConstants(target: object, constants: Record<string, number>): void {
+  for (const [name, value] of Object.entries(constants)) Object.defineProperty(target, name, { value, enumerable: true, configurable: true });
+}
+
+/**
+ * One end of a WebSocket as the platform holds it. The app gets `app`, which keeps this in a private
+ * field, so a property the app puts on its socket is only its own, whatever the name.
+ */
+export class SocketEnd {
+  readonly app = new TearWebSocket(this);
   readyState = READY_CONNECTING;
   url: string | null = null;
   protocol: string | null = null;
   /** The other end of its `WebSocketPair`, if it came from one. */
-  partner: TearWebSocket | null = null;
+  partner: SocketEnd | null = null;
   /** Set by `ctx.acceptWebSocket`: the tags, and that the platform owns it (hibernation). */
   hibernatable: { readonly tags: readonly string[]; readonly owner: unknown } | null = null;
   /** The connection the platform bound it to. */
@@ -100,11 +120,13 @@ export class TearWebSocket extends EventTarget {
   private binary = defaults.binaryType;
   /** The peer's close is left to the app to answer: the Worker's date says, or `accept({ allowHalfOpen })`. */
   halfOpen = defaults.halfOpen;
-  /** The peer closed it and the platform left the answer to the app, which can still send and close. */
+  /** A listener that throws keeps the event from those after it, and its error goes to whoever dispatched the event. */
+  readonly throwStops = defaults.throwStops;
+  /** The peer closed it and the platform left the answer to the app, which can still send and close. Also a hibernatable one that's lost. */
   private unanswered = false;
+  /** Its connection ended without a close by the app or the platform: `send()` and `close()` do nothing. */
+  private gone = false;
   private localAttachment: unknown = null;
-  /** Tags assigned by a host before hibernation takes over (`Object.assign` in the agents SDK). */
-  private assignedTags: string[] = [];
   /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
   accepted = false;
   /**
@@ -115,11 +137,6 @@ export class TearWebSocket extends EventTarget {
   private readonly registered = new Map<SocketListener, RegisteredListener[]>();
   /** The values of `onopen`, `onmessage`, `onclose` and `onerror`, by event type; none is `null`. */
   private readonly handlers = new Map<string, object>();
-  // Types only: the accessors are on the prototype (the static block below), and a field would hide them.
-  declare onopen: ((event: Event) => unknown) | null;
-  declare onmessage: ((event: MessageEvent) => unknown) | null;
-  declare onclose: ((event: Event & { code: number; reason: string; wasClean: boolean }) => unknown) | null;
-  declare onerror: ((event: ErrorEvent) => unknown) | null;
   /**
    * The one listener behind those properties: it's registered like any other, so a handler keeps its
    * place among the listeners when it's replaced, and what it throws goes where theirs does.
@@ -137,37 +154,9 @@ export class TearWebSocket extends EventTarget {
    */
   reportListenerError: ((err: unknown) => void) | null = null;
 
-  static readonly CONNECTING = READY_CONNECTING;
-  static readonly OPEN = READY_OPEN;
-  static readonly CLOSING = READY_CLOSING;
-  static readonly CLOSED = READY_CLOSED;
-
   readonly role: "pair" | "proxy" | "hibernated";
 
-  static {
-    for (const type of ["open", "message", "close", "error"]) {
-      Object.defineProperty(this.prototype, `on${type}`, {
-        configurable: true,
-        enumerable: true,
-        get(this: TearWebSocket): object | null {
-          return this.handlers.get(type) ?? null;
-        },
-        // As workerd's: an object that isn't a function is kept but never called, and a primitive is `null`.
-        set(this: TearWebSocket, value: unknown) {
-          if (typeof value === "function" || (typeof value === "object" && value !== null)) {
-            this.handlers.set(type, value);
-            this.addEventListener(type, this.runHandler);
-          } else {
-            this.handlers.delete(type);
-            this.removeEventListener(type, this.runHandler);
-          }
-        },
-      });
-    }
-  }
-
   constructor(role: "pair" | "proxy" | "hibernated") {
-    super();
     this.role = role;
   }
 
@@ -180,18 +169,19 @@ export class TearWebSocket extends EventTarget {
     if (type === "arraybuffer" || type === "blob") this.binary = type;
   }
 
-  get tags(): string[] {
-    // A live socket carries tags as an ordinary property, like workerd: keep the array identity.
-    return this.hibernatable !== null ? [...this.hibernatable.tags] : this.assignedTags;
+  handler(type: string): object | null {
+    return this.handlers.get(type) ?? null;
   }
 
-  /**
-   * A host may enrich the server end with connection fields before it accepts it (`WebSockets` in
-   * the agents SDK does `Object.assign(server, { tags })`). The native socket takes an own property;
-   * this one must stay assignable through the hibernation-aware getter above.
-   */
-  set tags(tags: string[]) {
-    this.assignedTags = tags;
+  /** As workerd's: an object that isn't a function is kept but never called, and a primitive is `null`. */
+  setHandler(type: string, value: unknown): void {
+    if (typeof value === "function" || (typeof value === "object" && value !== null)) {
+      this.handlers.set(type, value);
+      this.addEventListener(type, this.runHandler);
+    } else {
+      this.handlers.delete(type);
+      this.removeEventListener(type, this.runHandler);
+    }
   }
 
   /**
@@ -204,7 +194,7 @@ export class TearWebSocket extends EventTarget {
    * says: an earlier abort listener that dispatches or stops the abort event sees native timing,
    * since no removal is replayed on this side.
    */
-  override addEventListener(type: string, listener: SocketListener | null, options?: boolean | AddEventListenerOptions): void {
+  addEventListener(type: string, listener: SocketListener | null, options?: boolean | AddEventListenerOptions): void {
     if (listener === null) return;
     const capture = typeof options === "boolean" ? options : options?.capture === true;
     const optionsObject = typeof options === "object" ? options : undefined;
@@ -220,7 +210,7 @@ export class TearWebSocket extends EventTarget {
       const old = entries[found]!;
       if (old.live && old.signal?.aborted !== true) return;
       this.drop(old);
-      super.removeEventListener(old.type, old.wrapped, old.capture);
+      native.removeEventListener.call(this.app, old.type, old.wrapped, old.capture);
     }
     let entry: RegisteredListener | null = null;
     const wrapped: EventListener = (ev) => {
@@ -232,12 +222,13 @@ export class TearWebSocket extends EventTarget {
       // the name of the event that invoked the listener.
       const rejected = this.listenerRejecter();
       try {
-        const result: unknown = typeof listener === "function" ? listener.call(this, ev) : listener.handleEvent(ev);
+        const result: unknown = typeof listener === "function" ? listener.call(this.app, ev) : listener.handleEvent(ev);
         if (result !== null && (typeof result === "object" || typeof result === "function") && typeof (result as PromiseLike<unknown>).then === "function") {
           // An async listener: its rejection is Bun's uncaught one unless it goes where a throw does.
           void Promise.resolve(result).then(undefined, rejected);
         }
       } catch (err) {
+        if (this.throwStops) ev.stopImmediatePropagation();
         this.listenerFailed(err);
       }
     };
@@ -258,17 +249,17 @@ export class TearWebSocket extends EventTarget {
         if (entry !== null) this.drop(entry);
       }, { once: true });
     }
-    super.addEventListener(type, wrapped, optionsObject === undefined ? capture : optionsObject);
+    native.addEventListener.call(this.app, type, wrapped, optionsObject === undefined ? capture : optionsObject);
   }
 
-  override removeEventListener(type: string, listener: SocketListener | null, options?: boolean | Bun.EventListenerOptions): void {
+  removeEventListener(type: string, listener: SocketListener | null, options?: boolean | Bun.EventListenerOptions): void {
     if (listener === null) return;
     const capture = typeof options === "boolean" ? options : options?.capture === true;
     const entries = this.registered.get(listener);
     const entry = entries?.find((e) => e.type === type && e.capture === capture);
     if (entry === undefined) return;
     this.drop(entry);
-    super.removeEventListener(type, entry.wrapped, capture);
+    native.removeEventListener.call(this.app, type, entry.wrapped, capture);
   }
 
   /**
@@ -283,6 +274,20 @@ export class TearWebSocket extends EventTarget {
     if (at === -1) return;
     entries.splice(at, 1);
     if (entries.length === 0) this.registered.delete(entry.listener);
+  }
+
+  /** The app's own dispatch: what a listener throws is thrown here (`throwStops`), or only reported. */
+  dispatchEvent(ev: Event): boolean {
+    const outer = this.listenerErrors;
+    const threw: unknown[] = [];
+    this.listenerErrors = this.throwStops ? threw : null;
+    try {
+      const result = native.dispatchEvent.call(this.app, ev);
+      if (threw.length > 0) throw threw[0];
+      return result;
+    } finally {
+      this.listenerErrors = outer;
+    }
   }
 
   /** How many registrations the socket keeps, for tests: one the target dropped must not linger. */
@@ -366,6 +371,7 @@ export class TearWebSocket extends EventTarget {
   }
 
   send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
+    if (this.gone) return;
     if (this.done) throw new TypeError("Can't call WebSocket send() after close().");
     if (data instanceof Blob) {
       const waiting = { reading: data };
@@ -383,7 +389,7 @@ export class TearWebSocket extends EventTarget {
   close(code?: number, reason?: string): void {
     if (code !== undefined) validateCloseCode(code);
     else if (reason !== undefined) throw new DOMException("If you specify a WebSocket close reason, you must also specify a code.", "InvalidAccessError");
-    if (this.done) return;
+    if (this.done || this.gone) return;
     this.readyState = this.unanswered ? READY_CLOSED : READY_CLOSING;
     this.pending.push({ close: [code ?? NO_CLOSE_CODE, reason ?? ""] });
     this.flush();
@@ -401,39 +407,151 @@ export class TearWebSocket extends EventTarget {
   }
 
   /**
-   * The peer closed `ws`, a hibernatable one. It can't survive an eviction now, so the platform
-   * forgets it and it keeps its attachment itself. `unanswered`: the app can still send, and close it.
-   * Static, and it reads the attachment itself: PartyServer puts its own attachment methods on the socket.
+   * The peer closed it, a hibernatable one, or its connection was lost. It can't survive an eviction
+   * now, so the platform forgets it and it keeps its attachment itself. `unanswered`: the app can still send, and close it.
    */
-  static closedByPeer(ws: TearWebSocket, unanswered: boolean): void {
-    ws.localAttachment = ws.sink?.attachment?.get() ?? null;
-    if (ws.sink !== null) ws.sink = { send: ws.sink.send, close: ws.sink.close };
-    ws.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
-    ws.unanswered = unanswered;
+  closedByPeer(unanswered: boolean): void {
+    this.localAttachment = this.sink?.attachment?.get() ?? null;
+    if (this.sink !== null) this.sink = { send: this.sink.send, close: this.sink.close };
+    this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
+    this.unanswered = unanswered;
   }
 
   /** An incoming frame: its `message` listeners run, each behind a wrapper that can keep a throw. */
   receive(body: Body): void {
     const data = frameData(body);
     const ev = new MessageEvent("message", { data: typeof data !== "string" && this.binary === "blob" ? new Blob([data]) : data });
-    this.dispatchEvent(ev);
+    native.dispatchEvent.call(this.app, ev);
   }
 
   /**
    * The peer closed: `close` listeners run, each behind a wrapper that can keep a throw.
    * `unanswered`: the platform sends no close back, so the app can still send, and close it.
+   * A lost connection (1006) changes `readyState` only after them, as on workerd, where the app's
+   * `close()` in the event still counts, except on a stub's socket (`stub`).
    */
-  closed(code: number, reason: string, wasClean: boolean, unanswered = false): void {
-    this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
+  closed(code: number, reason: string, wasClean: boolean, unanswered = false, stub = false): void {
+    const lost = code === 1006;
+    if (lost && stub && !this.done) this.gone = true;
+    if (!lost) this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
     this.unanswered = unanswered;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
     Object.assign(ev, { code, reason, wasClean });
-    this.dispatchEvent(ev);
+    native.dispatchEvent.call(this.app, ev);
+    if (lost && !this.done) this.gone = true;
+    if (lost) this.readyState = this.gone ? READY_CLOSING : READY_CLOSED;
   }
 
   /** A listener threw `err`, which ends the connection: `error` listeners run, as workerd's. */
   errored(err: unknown): void {
-    this.dispatchEvent(new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
+    if (!this.done) this.gone = true;
+    this.readyState = READY_CLOSED;
+    native.dispatchEvent.call(this.app, new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
+  }
+}
+
+/** The WebSocket an app has. */
+export class TearWebSocket extends EventTarget {
+  static readonly CONNECTING = READY_CONNECTING;
+  static readonly OPEN = READY_OPEN;
+  static readonly CLOSING = READY_CLOSING;
+  static readonly CLOSED = READY_CLOSED;
+
+  // Types only: the accessors are on the prototype (the static block below), and a field would hide them.
+  declare onopen: ((event: Event) => unknown) | null;
+  declare onmessage: ((event: MessageEvent) => unknown) | null;
+  declare onclose: ((event: Event & { code: number; reason: string; wasClean: boolean }) => unknown) | null;
+  declare onerror: ((event: ErrorEvent) => unknown) | null;
+
+  readonly #end: SocketEnd;
+
+  static {
+    const { CONNECTING, OPEN, CLOSING, CLOSED } = this;
+    defineConstants(this.prototype, { CONNECTING, OPEN, CLOSING, CLOSED, ...READY_STATES });
+    for (const name of ["readyState", "url", "protocol"]) Object.defineProperty(this.prototype, name, { enumerable: true });
+    for (const type of ["open", "message", "close", "error"]) {
+      Object.defineProperty(this.prototype, `on${type}`, {
+        configurable: true,
+        enumerable: true,
+        get(this: TearWebSocket): object | null {
+          return this.#end.handler(type);
+        },
+        set(this: TearWebSocket, value: unknown) {
+          this.#end.setHandler(type, value);
+        },
+      });
+    }
+  }
+
+  constructor(end: SocketEnd) {
+    super();
+    this.#end = end;
+  }
+
+  /** The platform's side of `ws`, or `null` if it isn't a socket (nor is a `Proxy` of one, as on workerd). */
+  static end(ws: unknown): SocketEnd | null {
+    return typeof ws === "object" && ws !== null && #end in ws ? ws.#end : null;
+  }
+
+  get readyState(): number {
+    return this.#end.readyState;
+  }
+
+  get url(): string | null {
+    return this.#end.url;
+  }
+
+  get protocol(): string | null {
+    return this.#end.protocol;
+  }
+
+  get binaryType(): BinaryType {
+    return this.#end.binaryType;
+  }
+
+  set binaryType(type: BinaryType) {
+    this.#end.binaryType = type;
+  }
+
+  get tags(): string[] {
+    return [...(this.#end.hibernatable?.tags ?? [])];
+  }
+
+  /** workerd's socket has no `tags`, so one the app assigns is its own (`Object.assign(server, { tags })` in the agents SDK). */
+  set tags(value: string[]) {
+    Object.defineProperty(this, "tags", { value, writable: true, enumerable: true, configurable: true });
+  }
+
+  override addEventListener(...args: Parameters<SocketEnd["addEventListener"]>): void {
+    this.#end.addEventListener(...args);
+  }
+
+  override removeEventListener(...args: Parameters<SocketEnd["removeEventListener"]>): void {
+    this.#end.removeEventListener(...args);
+  }
+
+  override dispatchEvent(ev: Event): boolean {
+    return this.#end.dispatchEvent(ev);
+  }
+
+  accept(options?: { allowHalfOpen?: boolean } | null): void {
+    this.#end.accept(options);
+  }
+
+  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
+    this.#end.send(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.#end.close(code, reason);
+  }
+
+  serializeAttachment(value: unknown): void {
+    this.#end.serializeAttachment(value);
+  }
+
+  deserializeAttachment(): unknown {
+    return this.#end.deserializeAttachment();
   }
 }
 
@@ -442,12 +560,12 @@ export class WebSocketPair {
   readonly 0: TearWebSocket;
   readonly 1: TearWebSocket;
   constructor() {
-    const client = new TearWebSocket("pair");
-    const server = new TearWebSocket("pair");
+    const client = new SocketEnd("pair");
+    const server = new SocketEnd("pair");
     client.partner = server;
     server.partner = client;
-    this[0] = client;
-    this[1] = server;
+    this[0] = client.app;
+    this[1] = server.app;
   }
   *[Symbol.iterator](): IterableIterator<TearWebSocket> {
     yield this[0];
@@ -470,9 +588,8 @@ export class PlatformResponse extends BaseResponse {
 }
 
 /** The WebSocket a response carries (`webSocket` in its init), if any. */
-export function webSocketOf(res: Response): TearWebSocket | null {
-  const ws = (res as { webSocket?: unknown }).webSocket;
-  return ws instanceof TearWebSocket ? ws : null;
+export function webSocketOf(res: Response): SocketEnd | null {
+  return TearWebSocket.end((res as { webSocket?: unknown }).webSocket);
 }
 
 /** Deterministic in-memory Cloudflare Cache API (`caches.default` / `caches.open(name)`, T72). */
@@ -484,6 +601,33 @@ interface CacheEntry {
   readonly expiresNs: bigint | null;
 }
 
+/** Parsed `Cache-Control` directives, keeping every `private` token so bare `private` isn't masked by `private=Set-Cookie`. */
+interface CacheDirectives {
+  readonly values: Map<string, string>;
+  readonly privateValues: string[];
+}
+
+function cacheDirectives(header: string): CacheDirectives {
+  const values = new Map<string, string>();
+  const privateValues: string[] = [];
+  for (const part of header.split(",")) {
+    const eq = part.indexOf("=");
+    const name = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (name.length === 0) continue;
+    const value = eq === -1 ? "" : part.slice(eq + 1).trim();
+    if (name === "private") privateValues.push(value.toLowerCase());
+    values.set(name, value);
+  }
+  return { values, privateValues };
+}
+
+function responseAgeSeconds(headers: Headers): bigint {
+  const raw = headers.get("age");
+  if (raw === null) return 0n;
+  const match = /^\s*(\d+)\s*$/.exec(raw);
+  return match !== null ? BigInt(match[1]!) : 0n;
+}
+
 export class TearCache {
   private readonly entries = new Map<string, CacheEntry>();
   private readonly nowNs: () => bigint;
@@ -492,16 +636,19 @@ export class TearCache {
     this.nowNs = nowNs;
   }
 
+  /** The URL an entry is stored under: absolute, without the fragment. Null for a method the cache doesn't serve. */
   private keyOf(req: Request | string | URL, ignoreMethod = false): string | null {
     const method = req instanceof Request ? req.method.toUpperCase() : "GET";
     if (!ignoreMethod && method !== "GET") return null;
-    if (req instanceof Request) return req.url;
-    if (req instanceof URL) return req.href;
+    const input = req instanceof Request ? req.url : String(req);
+    let url: URL;
     try {
-      return new URL(String(req)).href;
+      url = new URL(input);
     } catch {
-      return String(req);
+      throw new TypeError(`Invalid URL: ${input}`);
     }
+    url.hash = "";
+    return url.href;
   }
 
   async match(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<Response | undefined> {
@@ -518,13 +665,21 @@ export class TearCache {
 
   async put(request: Request | string | URL, response: Response): Promise<void> {
     const key = this.keyOf(request, false);
-    if (key === null) throw new TypeError("Cache.put() only supports GET requests.");
-    const cc = response.headers.get("cache-control") ?? "";
-    if (/\bno-store\b/i.test(cc)) return;
+    if (key === null) throw new TypeError("Cannot cache response to non-GET request.");
+    if (response.status === 206) throw new TypeError("Cannot cache response to a range request (206 Partial Content).");
+    if (response.headers.get("vary")?.includes("*")) throw new TypeError("Cannot cache response with 'Vary: *' header.");
+    const cc = cacheDirectives(response.headers.get("cache-control") ?? "");
+    // A single `private=Set-Cookie` directive stores the response without its cookies.
+    const hasPrivate = cc.privateValues.length > 0;
+    const dropCookies = cc.privateValues.length === 1 && cc.privateValues[0] === "set-cookie";
+    const cacheable = !cc.values.has("no-store") && (dropCookies || !(hasPrivate || response.headers.has("set-cookie")));
+    const now = this.nowNs();
     let expiresNs: bigint | null = null;
-    const m = /\b(?:s-maxage|max-age)=(\d+)\b/i.exec(cc);
-    if (m !== null) {
-      expiresNs = this.nowNs() + BigInt(m[1]!) * 1_000_000_000n;
+    const maxAge = cc.values.has("no-cache") ? "0" : cc.values.get("s-maxage") || cc.values.get("max-age");
+    if (maxAge !== undefined) {
+      const seconds = BigInt(/^"?(\d+)/.exec(maxAge)?.[1] ?? "0");
+      const remaining = seconds - responseAgeSeconds(response.headers);
+      expiresNs = remaining > 0n ? now + remaining * 1_000_000_000n : now;
     } else {
       const exp = response.headers.get("expires");
       if (exp !== null) {
@@ -532,10 +687,22 @@ export class TearCache {
         if (Number.isFinite(ms)) expiresNs = BigInt(ms) * 1_000_000n;
       }
     }
-    const body = new Uint8Array(await response.clone().arrayBuffer());
+    const expired = expiresNs !== null && expiresNs <= now;
+    const status = response.status;
+    const statusText = response.statusText;
     const headers: [string, string][] = [];
-    response.headers.forEach((v, k) => headers.push([k, v]));
-    this.entries.set(key, { status: response.status, statusText: response.statusText, headers, body, expiresNs });
+    if (cacheable && !expired) {
+      response.headers.forEach((v, k) => {
+        if (!(dropCookies && k === "set-cookie")) headers.push([k, v]);
+      });
+    }
+    const body = new Uint8Array(await response.arrayBuffer()); // used up even if the response isn't stored
+    if (!cacheable) return;
+    if (expired) {
+      this.entries.delete(key);
+      return;
+    }
+    this.entries.set(key, { status, statusText, headers, body, expiresNs });
   }
 
   async delete(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<boolean> {
@@ -571,8 +738,10 @@ let saved: {
   WebSocketPair: unknown;
   WebSocketRequestResponsePair: unknown;
   caches: unknown;
+  undoTimingSafeEqual: () => void;
 } | null = null;
 let savedSocketPrototype: {
+  socket: typeof WebSocket;
   proto: Record<string, unknown>; // the one patched: tear's hooks give `WebSocket` another
   close: unknown;
   serializeAttachment: unknown;
@@ -589,11 +758,13 @@ function installSocketPrototype(): void {
   const proto = WebSocket.prototype as unknown as Record<string, unknown>;
   if (savedSocketPrototype !== null) return;
   savedSocketPrototype = {
+    socket: WebSocket,
     proto,
     close: proto["close"],
     serializeAttachment: proto["serializeAttachment"],
     deserializeAttachment: proto["deserializeAttachment"],
   };
+  for (const target of [WebSocket, proto]) defineConstants(target, READY_STATES);
   const nativeClose = savedSocketPrototype.close;
   if (typeof proto["serializeAttachment"] !== "function") {
     proto["serializeAttachment"] = function serializeAttachment(value: unknown): void {
@@ -627,7 +798,8 @@ function installSocketPrototype(): void {
 
 function uninstallSocketPrototype(): void {
   if (savedSocketPrototype === null) return;
-  const { proto, ...members } = savedSocketPrototype;
+  const { socket, proto, ...members } = savedSocketPrototype;
+  for (const target of [socket, proto]) for (const name of Object.keys(READY_STATES)) Reflect.deleteProperty(target, name);
   for (const [key, value] of Object.entries(members)) {
     if (value === undefined) delete proto[key];
     else proto[key] = value;
@@ -635,23 +807,54 @@ function uninstallSocketPrototype(): void {
   savedSocketPrototype = null;
 }
 
-/** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, and the platform's `Response`. */
+function restoreGlobal(g: Record<string, unknown>, key: string, value: unknown): void {
+  if (value === undefined) delete g[key];
+  else g[key] = value;
+}
+
+/** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, `crypto.subtle.timingSafeEqual`, and the platform's `Response`. */
 export function installPlatformGlobals(nowNs: () => bigint = () => 0n, socketDefaults = NEWEST): void {
   const g = globalThis as unknown as Record<string, unknown>;
-  if (installed++ === 0) {
-    saved = {
+  if (installed === 0) {
+    const snapshot = {
       Response: globalThis.Response,
       WebSocketPair: g["WebSocketPair"],
       WebSocketRequestResponsePair: g["WebSocketRequestResponsePair"],
       caches: g["caches"],
+      undoTimingSafeEqual: () => {},
     };
-    g["Response"] = PlatformResponse;
-    g["WebSocketPair"] = WebSocketPair;
-    g["WebSocketRequestResponsePair"] = WebSocketRequestResponsePair;
-    installSocketPrototype();
+    let undoTse: (() => void) | null = null;
+    let setResponse = false;
+    let setWsPair = false;
+    let setWsReqResp = false;
+    let setSockProto = false;
+    try {
+      undoTse = installTimingSafeEqual();
+      g["Response"] = PlatformResponse;
+      setResponse = true;
+      g["WebSocketPair"] = WebSocketPair;
+      setWsPair = true;
+      g["WebSocketRequestResponsePair"] = WebSocketRequestResponsePair;
+      setWsReqResp = true;
+      installSocketPrototype();
+      setSockProto = true;
+      g["caches"] = new TearCacheStorage(nowNs);
+      snapshot.undoTimingSafeEqual = undoTse;
+      saved = snapshot;
+      installed = 1;
+    } catch (err) {
+      if (setSockProto) uninstallSocketPrototype();
+      if (setWsReqResp) restoreGlobal(g, "WebSocketRequestResponsePair", snapshot.WebSocketRequestResponsePair);
+      if (setWsPair) restoreGlobal(g, "WebSocketPair", snapshot.WebSocketPair);
+      if (setResponse) g["Response"] = snapshot.Response;
+      undoTse?.();
+      throw err;
+    }
+  } else {
+    // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
+    g["caches"] = new TearCacheStorage(nowNs);
+    installed++;
   }
-  // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
-  g["caches"] = new TearCacheStorage(nowNs);
   defaults = socketDefaults;
 }
 
@@ -659,6 +862,7 @@ export function uninstallPlatformGlobals(): void {
   if (installed === 0 || --installed > 0) return;
   forgetRefusals();
   uninstallSocketPrototype();
+  saved!.undoTimingSafeEqual();
   const g = globalThis as unknown as Record<string, unknown>;
   g["Response"] = saved!.Response;
   for (const [k, v] of [
@@ -666,8 +870,7 @@ export function uninstallPlatformGlobals(): void {
     ["WebSocketRequestResponsePair", saved!.WebSocketRequestResponsePair],
     ["caches", saved!.caches],
   ] as const) {
-    if (v === undefined) delete g[k];
-    else g[k] = v;
+    restoreGlobal(g, k, v);
   }
   saved = null;
   defaults = NEWEST;
