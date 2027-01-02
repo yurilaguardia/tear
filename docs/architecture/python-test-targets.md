@@ -31,7 +31,7 @@ Python discovery is layered beside tear's existing target selection without chan
 - **Bare `tear test` keeps its existing search.** It finds the same TypeScript, system, component, and Rust targets as before with the same skipped directories, and adds `*.tear.py` files beside them (four folders deep).
 - **Generic folder targets (`tear test <folder>`).** A directory that is not a Rust `tear-host` crate is searched four folders deep for TypeScript (`*.tear.ts`, `*.system.ts`, `*.tear.tsx`, `*.tear.jsx`), Python (`*.tear.py`), and Rust `[package]` crates depending on `tear-host` (virtual workspaces without `[package]` are skipped). Passing both a folder and a file inside it runs that target once.
 - **Python-only skipped directories.** Python discovery skips hidden directories (`.git`, `.venv`, `.tox`, `.nox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.eggs`), `node_modules`, `target`, `fixtures`, `alpha`, `__pycache__`, `venv`, `*.egg-info`, and any directory containing `pyvenv.cfg` or `conda-meta/` (including when that directory is the search root itself, such as `examples/`). These Python-specific exclusions apply only to Python discovery so existing TypeScript discovery is unchanged.
-- **Missing Python or `tear_host` never stops other tests.** When a folder or bare search finds `*.tear.py` files alongside tests in other languages and Python or `tear_host` is missing, tear skips the discovered Python files, runs the other tests to decide the exit code, and reports the skipped Python files and reasons (both in human output and under `"skipped"` in `--json`). Naming a Python file directly, or searching a folder that has only Python tests, still exits with status 3. A Python test that starts and then fails during import or protocol setup is always an error, never a skip.
+- **Missing or unusable Python setup never stops other tests.** Discovered `*.tear.py` files are only inspected for `--test` ids not already found in other targets, so if every requested `--test` id is satisfied elsewhere, no discovered Python file is started (explicitly named `.py` files are still always inspected). When a folder or bare search needs discovered `*.tear.py` files alongside tests in other languages and Python cannot be resolved or fails its `import tear_host` setup check (for example missing `tear_host` or an unconfigured `pyenv` shim exiting 127), tear skips the discovered Python files, runs the other tests to decide the exit code, and reports the skipped Python files and reasons (both in human output and under `"skipped"` in `--json`). Naming a Python file directly, or searching a folder that has only Python tests, still exits with status 3. A Python test that starts and then fails during import or protocol setup is always an error, never a skip.
 
 ## 3. Interpreter selection, working directory, and replay paths
 
@@ -51,6 +51,7 @@ Three runtime details:
 
 ## 4. Known limits
 
-- With `--host`, a test id ending in `.py` must be passed with `--test <ID>` because a bare positional ending in `.py` is parsed as a file target.
+- With any target (including `--host`), a bare test id ending in `.py` is parsed as a file target and must be passed with `--test <ID>`.
+- `--replay` without a target needs a target or `--test` name once a folder holds more than one test.
 - A replay command printed under `uv run tear test ...` prints `tear test ...` and needs `uv run` in front again when `tear` is not installed on `PATH`.
 - Folder and no-target discovery searches four folders deep; deeper files can still be passed by path.
