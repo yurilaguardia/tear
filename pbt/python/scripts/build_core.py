@@ -83,10 +83,23 @@ def main(argv: list[str] | None = None) -> int:
         f"--remap-path-prefix={cargo_home}=/cargo",
         f"--remap-path-prefix={repo_root}=/tear",
     ]
+    link_args: list[str] = []
     if lib_name.endswith(".dylib"):
-        remap_flags.append(f"-Clink-arg=-Wl,-install_name,@rpath/{lib_name}")
+        link_args.extend(
+            [
+                f"-Clink-arg=-Wl,-install_name,@rpath/{lib_name}",
+                "-Clink-arg=-Wl,-reproducible",
+                "-Clink-arg=-Wl,-S",
+            ]
+        )
     elif lib_name.endswith(".so"):
-        remap_flags.append(f"-Clink-arg=-Wl,-soname,{lib_name}")
+        link_args.extend(
+            [
+                f"-Clink-arg=-Wl,-soname,{lib_name}",
+                "-Clink-arg=-Wl,--build-id=none",
+                "-Clink-arg=-Wl,--strip-debug",
+            ]
+        )
 
     base_target_dir = Path(env.get("CARGO_TARGET_DIR", str(repo_root / "target")))
     target_dir = base_target_dir / "pbt-python-ffi"
@@ -98,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     cmd = ["cargo", "rustc", "-q", "-p", "tear-pbt-ffi", "--profile", "ffi", "--crate-type", "cdylib"]
     if args.target is not None:
         cmd.extend(["--target", args.target])
+    if link_args:
+        cmd.append("--")
+        cmd.extend(link_args)
 
     proc = subprocess.run(cmd, cwd=repo_root, env=build_env)
     if proc.returncode != 0:
