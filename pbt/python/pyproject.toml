@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tear-pbt"
-version = "0.1.0"
+version = "0.4.0"
 description = "Property-based testing engine with integrated choice-sequence shrinking for Python"
 readme = "README.md"
 license = "MIT"
