@@ -42,6 +42,7 @@ from tear_host import (
     decode_reassembled_reply,
     encode_request,
     expect_eq,
+    known_bug,
     serve_tests_streams,
     threaded_round,
 )
@@ -1428,3 +1429,645 @@ def test_retained_failed_background_task_fails_trial_without_gc() -> None:
     assert r_multi[3].ok is False and r_multi[3].failure is not None
     assert r_multi[3].failure.name == "unique-id"
     assert r_multi[4].ok is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Deterministic task/loop error selection, multi-host settle, and sync hook matrix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("order_name", "labels"),
+    [
+        ("unmasked-first", ("balance", "tracked")),
+        ("masked-first", ("tracked", "balance")),
+    ],
+)
+def test_masked_and_unmasked_task_errors_unmasked_always_wins(
+    order_name: str, labels: tuple[str, str], tmp_path: Path
+) -> None:
+    class _StoreHost(Host[list[asyncio.Task[Any]], str, bool, None]):
+        def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+            return []
+
+        async def act(
+            self, tasks: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+        ) -> bool:
+            async def _check(label: str) -> None:
+                if label == "tracked":
+                    known_bug("tracked")
+                expect_eq(label, 0, 1)
+
+            for label in labels:
+                task = asyncio.create_task(_check(label))
+                tasks.append(task)
+                await asyncio.wait([task])
+                assert task.done()
+            return True
+
+    class _AuditTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id=f"mask-{order_name}", hosts=[], max_steps=1)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"store": _StoreHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("run")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("store", action)
+
+    # Repeated in-process runs must ALWAYS select the unmasked assertion.
+    for seed in range(1, 16):
+        replies = _run_requests(
+            _AuditTest(),
+            [
+                (1, OpenRequest(seed=seed, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (2, ActRequest(node="main", now_ns=10, action="run")),
+                (3, SettleRequest(node="main", now_ns=10)),
+                (4, CloseRequest()),
+            ],
+        )
+        assert replies[2].ok is False and replies[2].failure is not None
+        assert replies[2].failure.name == "balance"
+        assert replies[2].failure.known_bug is False
+        assert replies[3].ok is True
+
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        return
+
+    script = tmp_path / f"mask_{order_name}.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import asyncio
+            from tear_host import Choice, Host, Test, TestInfo, expect_eq, known_bug, serve_tests
+
+            class Store(Host):
+                def open(self, ctx):
+                    return []
+
+                async def act(self, tasks, action, ctx):
+                    async def check(label):
+                        if label == "tracked":
+                            known_bug("tracked")
+                        expect_eq(label, 0, 1)
+
+                    for label in {labels!r}:
+                        task = asyncio.create_task(check(label))
+                        tasks.append(task)
+                        await asyncio.wait([task])
+                        assert task.done()
+                    return True
+
+            class Audit(Test):
+                def info(self):
+                    return TestInfo(id="two", hosts=["store"], max_steps=1)
+
+                def hosts(self):
+                    return {{"store": Store()}}
+
+                def choices(self, w):
+                    return [Choice.exact("run")]
+
+                def act(self, w, action):
+                    w.send("store", action)
+
+            serve_tests(Audit())
+            """
+        ),
+        encoding="utf-8",
+    )
+    batch = _run_tear_cli(
+        tear_bin,
+        script,
+        ["--seed", "1", "--runs", "15", "--keep-going", "--no-shrink", "--masks", "skip", "--json"],
+    )
+    assert batch.returncode == 1, f"{order_name} batch failed: {batch.stdout}\n{batch.stderr}"
+    report = json.loads(batch.stdout)
+    assert report["passed"] == 0, f"{order_name} had masked passes: {report}"
+    assert report["maskedBugs"] == {}
+    assert report["failedRuns"] == 15
+    assert [f["origin"]["operator"] for f in report["failures"]] == ["assert:balance"]
+
+    token = report["failures"][0]["replayToken"]
+    replay = _run_tear_cli(
+        tear_bin,
+        script,
+        ["--replay", token, "--twice", "--masks", "skip", "--json"],
+    )
+    assert replay.returncode == 1
+    replay_rep = json.loads(replay.stdout)
+    assert replay_rep["identical"] is True
+    assert replay_rep["reproducedFailure"] is True
+    assert replay_rep["failure"]["kind"]["name"] == "balance"
+
+
+def test_multiple_unmasked_task_errors_select_creation_order_deterministically(
+    tmp_path: Path,
+) -> None:
+    class _SeveralHost(Host[list[asyncio.Task[Any]], str, int, None]):
+        def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+            return []
+
+        async def act(
+            self, jobs: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+        ) -> int:
+            async def _reject(label: str) -> None:
+                expect_eq(label, 0, 1)
+
+            for label in ("first", "second", "third"):
+                jobs.append(asyncio.create_task(_reject(label)))
+            await asyncio.wait(jobs)
+            return len(jobs)
+
+    class _SeveralTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="several", hosts=[], max_steps=1)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"queue": _SeveralHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("send")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("queue", action)
+
+    for seed in range(1, 21):
+        replies = _run_requests(
+            _SeveralTest(),
+            [
+                (1, OpenRequest(seed=seed, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (2, ActRequest(node="main", now_ns=10, action="send")),
+                (3, SettleRequest(node="main", now_ns=10)),
+                (4, CloseRequest()),
+            ],
+        )
+        assert replies[2].ok is False and replies[2].failure is not None
+        assert replies[2].failure.name == "first"
+        assert replies[3].ok is True
+
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        return
+
+    script = tmp_path / "several_tasks.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import asyncio
+            from tear_host import Choice, Host, Test, TestInfo, expect_eq, serve_tests
+
+            class Queue(Host):
+                def open(self, ctx):
+                    return []
+
+                async def act(self, jobs, action, ctx):
+                    async def reject(label):
+                        expect_eq(label, 0, 1)
+
+                    for label in ("first", "second", "third"):
+                        jobs.append(asyncio.create_task(reject(label)))
+                    await asyncio.wait(jobs)
+                    return len(jobs)
+
+            class Trial(Test):
+                def info(self):
+                    return TestInfo(id="several", hosts=["queue"], max_steps=1)
+
+                def hosts(self):
+                    return {"queue": Queue()}
+
+                def choices(self, w):
+                    return [Choice.exact("send")]
+
+                def act(self, w, action):
+                    w.send("queue", action)
+
+            serve_tests(Trial())
+            """
+        ),
+        encoding="utf-8",
+    )
+    batch = _run_tear_cli(
+        tear_bin,
+        script,
+        ["--seed", "1", "--runs", "15", "--keep-going", "--no-shrink", "--json"],
+    )
+    assert batch.returncode == 1
+    report = json.loads(batch.stdout)
+    operators = {occ["origin"]["operator"] for occ in report["occurrences"]}
+    assert operators == {"assert:first"}, f"non-deterministic operators: {operators}"
+    token = report["failures"][0]["replayToken"]
+    replay = _run_tear_cli(
+        tear_bin,
+        script,
+        ["--replay", token, "--twice", "--json"],
+    )
+    assert replay.returncode == 1
+    replay_rep = json.loads(replay.stdout)
+    assert replay_rep["identical"] is True
+    assert replay_rep["reproducedFailure"] is True
+    assert replay_rep["failure"]["kind"]["name"] == "first"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expect_pass"),
+    [
+        ("only", True),
+        ("first", True),
+        ("last", True),
+        ("unhandled", False),
+    ],
+)
+def test_multi_host_settle_runs_all_hosts_before_draining_task_errors(
+    mode: str, expect_pass: bool
+) -> None:
+    class _IdleHost(Host[None, str, None, None]):
+        def open(self, ctx: HostCtx) -> None:
+            return None
+
+        def act(self, app: None, action: str, ctx: HostCtx) -> None:
+            return None
+
+    class _QueueHost(Host[list[asyncio.Task[Any]], str, int, None]):
+        def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+            return []
+
+        async def act(
+            self, jobs: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+        ) -> int:
+            async def _reject() -> None:
+                raise ValueError("expected rejection")
+
+            jobs.append(asyncio.create_task(_reject()))
+            await asyncio.wait(jobs)
+            return len(jobs)
+
+        async def settle(self, jobs: list[asyncio.Task[Any]], ctx: HostCtx) -> None:
+            if jobs and mode != "unhandled":
+                replies = await asyncio.gather(*jobs, return_exceptions=True)
+                expect_eq("rejections", [str(r) for r in replies], ["expected rejection"])
+
+    class _MultiHostTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id=f"tasks-{mode}", hosts=[], max_steps=1)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            if mode == "last":
+                return {"idle": _IdleHost(), "queue": _QueueHost()}
+            if mode == "first":
+                return {"queue": _QueueHost(), "idle": _IdleHost()}
+            return {"queue": _QueueHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("send")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("queue", action)
+
+    replies = _run_requests(
+        _MultiHostTest(),
+        [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, ActRequest(node="main", now_ns=10, action="send")),
+            (3, SettleRequest(node="main", now_ns=10)),
+            (4, CloseRequest()),
+        ],
+    )
+    assert replies[0].ok is True
+    assert replies[1].ok is True
+    if expect_pass:
+        assert replies[2].ok is True, f"mode={mode} unexpectedly failed settle: {replies[2].error}"
+    else:
+        assert replies[2].ok is False and replies[2].error is not None
+        assert replies[2].error.kind is ErrorKind.DEFECT
+        assert "expected rejection" in replies[2].error.message
+    assert replies[3].ok is True
+
+
+@pytest.mark.parametrize("where", ["in-act", "in-settle"])
+def test_masked_loop_callback_does_not_hide_unmasked_task_failure(where: str) -> None:
+    def _masked_cb() -> None:
+        known_bug("tracked")
+
+    class _CbAndTaskHost(Host[dict[str, Any], str, int, None]):
+        def open(self, ctx: HostCtx) -> dict[str, Any]:
+            return {"tasks": [], "armed": False}
+
+        async def _spawn_both(self, tasks: list[asyncio.Task[Any]]) -> None:
+            async def _unmasked() -> None:
+                expect_eq("balance", 0, 1)
+
+            asyncio.get_running_loop().call_soon(_masked_cb)
+            task = asyncio.create_task(_unmasked())
+            tasks.append(task)
+            await asyncio.wait([task])
+
+        async def act(
+            self, app: dict[str, Any], action: str, ctx: HostCtx
+        ) -> int:
+            if where == "in-act":
+                await self._spawn_both(app["tasks"])
+            else:
+                app["armed"] = True
+            return 1
+
+        async def settle(self, app: dict[str, Any], ctx: HostCtx) -> None:
+            if where == "in-settle" and app["armed"]:
+                app["armed"] = False
+                await self._spawn_both(app["tasks"])
+
+    class _CbAndTaskTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id=f"cb-task-{where}", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"svc": _CbAndTaskHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("go")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("svc", action)
+
+    replies = _run_requests(
+        _CbAndTaskTest(),
+        [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, ActRequest(node="main", now_ns=10, action="go")),
+            (3, SettleRequest(node="main", now_ns=10)),
+            (4, CloseRequest()),
+        ],
+    )
+    failed_reply = replies[1] if where == "in-act" else replies[2]
+    assert failed_reply.ok is False and failed_reply.failure is not None
+    assert failed_reply.failure.name == "balance"
+    assert failed_reply.failure.known_bug is False
+    assert replies[3].ok is True
+
+
+def _safe_create_task(coro: Any) -> Any:
+    try:
+        return asyncio.create_task(coro)
+    except BaseException:
+        coro.close()
+        raise
+
+
+def _safe_gather(coro: Any) -> Any:
+    try:
+        return asyncio.gather(coro)
+    except BaseException:
+        coro.close()
+        raise
+
+
+@pytest.mark.parametrize(
+    ("mode", "width", "expect_ok"),
+    [
+        ("plain", 1, True),
+        ("plain", 2, True),
+        ("runs", 1, True),
+        ("runs", 2, True),
+        ("lazy", 1, True),
+        ("lazy", 2, True),
+        ("runs-lazy", 1, True),
+        ("runs-lazy", 2, True),
+        ("mixed", 1, True),
+        ("mixed", 2, True),
+        ("same-loop", 1, True),
+        ("same-loop", 2, True),
+        ("async-task", 1, True),
+        ("async-task", 2, True),
+        ("async-gather", 1, True),
+        ("async-gather", 2, True),
+        ("late-task", 1, True),
+        ("late-task", 2, False),
+        ("late-gather", 1, True),
+        ("late-gather", 2, False),
+        ("task", 1, False),
+        ("task", 2, False),
+        ("warm-task", 1, False),
+        ("warm-task", 2, False),
+        ("loop", 1, False),
+        ("loop", 2, False),
+        ("gather", 1, False),
+        ("gather", 2, False),
+    ],
+)
+def test_sync_and_async_act_matrix_across_widths(
+    mode: str, width: int, expect_ok: bool
+) -> None:
+    async def _one() -> int:
+        await asyncio.sleep(0)
+        return 1
+
+    class _MatrixHost(Host[list[Any], str, Any, None]):
+        if mode.startswith("async") or mode.startswith("warm") or mode == "same-loop":
+
+            async def open(self, ctx: HostCtx) -> list[Any]:
+                return [asyncio.get_running_loop(), 0]
+
+        else:
+
+            def open(self, ctx: HostCtx) -> list[Any]:
+                if mode == "runs":
+                    expect_eq("start", asyncio.run(_one()), 1)
+                return [None, 0]
+
+        if mode.startswith("async"):
+
+            async def act(self, app: list[Any], action: str, ctx: HostCtx) -> Any:
+                expect_eq("app-loop", app[0] is asyncio.get_running_loop(), True)
+                if mode == "async-gather":
+                    return (await asyncio.gather(_one()))[0]
+                return await asyncio.create_task(_one())
+
+        else:
+
+            def act(self, app: list[Any], action: str, ctx: HostCtx) -> Any:
+                app[1] += 1
+                if mode == "plain":
+                    return 1
+                if mode == "runs":
+                    return asyncio.run(_one())
+                if mode == "lazy":
+                    return _one()
+                if mode == "runs-lazy":
+                    expect_eq("sync", asyncio.run(_one()), 1)
+                    return _one()
+                if mode == "mixed":
+                    return _one() if app[1] == 1 else asyncio.run(_one())
+                if mode == "late-task":
+                    return _one() if app[1] == 1 else _safe_create_task(_one())
+                if mode == "late-gather":
+                    return _one() if app[1] == 1 else _safe_gather(_one())
+                if mode == "same-loop":
+                    fut: asyncio.Future[int] = app[0].create_future()
+                    app[0].call_soon(fut.set_result, 1)
+                    return fut
+                if mode == "gather":
+                    return _safe_gather(_one())
+                if mode.endswith("task"):
+                    return _safe_create_task(_one())
+                if mode == "loop":
+                    return asyncio.get_running_loop().create_task(_one())
+                raise ValueError(mode)
+
+    class _MatrixTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(
+                id=f"matrix-{mode}-{width}",
+                hosts=[],
+                concurrency=2 if width > 1 else None,
+                max_steps=1,
+            )
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"svc": _MatrixHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("save")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("svc", action)
+
+    reqs: list[tuple[int, Request]] = [
+        (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir=""))
+    ]
+    if width == 1:
+        reqs.append((2, ActRequest(node="main", now_ns=10, action="save")))
+        reqs.append((3, SettleRequest(node="main", now_ns=10)))
+        reqs.append((4, CloseRequest()))
+    else:
+        sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+        reqs.append((2, ActRequest(node="main", now_ns=10, action="save", schedules=sched2)))
+        reqs.append((3, ActRequest(node="main", now_ns=10, action="save", schedules=sched2)))
+        reqs.append((4, SettleRequest(node="main", now_ns=10)))
+        reqs.append((5, CloseRequest()))
+
+    replies = _run_requests(_MatrixTest(), reqs)
+    assert replies[0].ok is True
+    act_replies = replies[1 : 1 + width]
+    if expect_ok:
+        assert all(r.ok and r.result == 1 for r in act_replies), (
+            f"mode={mode} width={width} failed: {[(r.ok, r.result, r.error) for r in replies]}"
+        )
+        assert replies[-2].ok is True
+    else:
+        assert all(not r.ok for r in act_replies), (
+            f"mode={mode} width={width} unexpectedly passed: {act_replies}"
+        )
+        for r in act_replies:
+            assert r.error is not None
+            assert r.error.kind is ErrorKind.DEFECT, f"mode={mode} wrong kind: {r.error}"
+            assert "async def" in r.error.message, f"mode={mode} missing guidance: {r.error.message}"
+    assert replies[-1].ok is True
+
+
+@pytest.mark.parametrize("phase", ["open", "act", "round", "settle", "close"])
+@pytest.mark.parametrize(
+    ("mode", "expect_ok"),
+    [
+        ("plain", True),
+        ("runs", True),
+        ("lazy", True),
+        ("task", False),
+    ],
+)
+def test_lifecycle_phases_sync_hook_matrix(
+    phase: str, mode: str, expect_ok: bool
+) -> None:
+    async def _finish(value: Any) -> Any:
+        await asyncio.sleep(0)
+        return value
+
+    def _sync(value: Any) -> Any:
+        if mode == "task":
+            return _safe_create_task(_finish(value))
+        if mode == "runs":
+            return asyncio.run(_finish(value))
+        if mode == "lazy":
+            return _finish(value)
+        return value
+
+    class _PhaseHost(Host[list[int], str, Any, None]):
+        def open(self, ctx: HostCtx) -> Any:
+            return _sync([]) if phase == "open" else []
+
+        def act(self, app: list[int], action: str, ctx: HostCtx) -> Any:
+            return _sync(1) if phase == "act" else 1
+
+        def round(self, app: list[int], actions: list[str], ctx: HostCtx) -> Any:
+            return _sync([1] * len(actions))
+
+        def settle(self, app: list[int], ctx: HostCtx) -> Any:
+            if phase == "settle":
+                return _sync(None)
+            return None
+
+        def close(self, app: list[int], ctx: HostCtx) -> Any:
+            if phase == "close":
+                return _sync(None)
+            return None
+
+    class _PhaseTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(
+                id=f"phase-{phase}-{mode}",
+                hosts=[],
+                concurrency=2 if phase == "round" else None,
+                max_steps=1,
+            )
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"svc": _PhaseHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("write")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("svc", action)
+
+    if phase == "round":
+        sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+        reqs: list[tuple[int, Request]] = [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, ActRequest(node="main", now_ns=10, action="write", schedules=sched2)),
+            (3, ActRequest(node="main", now_ns=10, action="write", schedules=sched2)),
+            (4, SettleRequest(node="main", now_ns=10)),
+            (5, CloseRequest()),
+        ]
+    else:
+        reqs = [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, ActRequest(node="main", now_ns=10, action="write")),
+            (3, SettleRequest(node="main", now_ns=10)),
+            (4, CloseRequest()),
+        ]
+
+    replies = _run_requests(_PhaseTest(), reqs)
+    if expect_ok:
+        assert all(r.ok for r in replies), (
+            f"phase={phase} mode={mode} failed: {[(r.id, r.error) for r in replies if not r.ok]}"
+        )
+    else:
+        if phase in ("open", "settle"):
+            target = replies[0]
+        elif phase == "act":
+            target = replies[1]
+        elif phase == "round":
+            target = replies[1]
+        else:
+            target = replies[-1]
+        assert target.ok is False and target.error is not None
+        assert target.error.kind is ErrorKind.DEFECT, (
+            f"phase={phase} mode={mode} wrong kind (must be DEFECT, not NO_QUIET): {target.error}"
+        )
+        assert "async def" in target.error.message, (
+            f"phase={phase} mode={mode} missing guidance: {target.error.message}"
+        )

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-import copy
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
-from typing import Any, ClassVar, Generic, Literal, NoReturn, TypeVar, cast
+from typing import Any, ClassVar, Generic, Literal, TypeVar, cast
 
 from .failure import HostError, TestFailure
 from .gen import GenDesc
@@ -39,146 +38,6 @@ StateT = TypeVar("StateT")
 ActionT = TypeVar("ActionT")
 
 _Mode = Literal["idle", "act", "check"]
-
-
-def _readonly_error(mode: str) -> NoReturn:
-    raise HostError.defect(f"{mode} is read-only")
-
-
-class _ReadOnlyList(list[Any]):
-    """Read-only `list` view that rejects in-place mutations during `check`/`choices`."""
-
-    __slots__ = ("_readonly_mode",)
-
-    def __init__(self, items: Iterable[Any], mode: str) -> None:
-        super().__init__(items)
-        self._readonly_mode = mode
-
-    def _forbid(self, *_args: Any, **_kwargs: Any) -> NoReturn:
-        _readonly_error(self._readonly_mode)
-
-    __setitem__ = _forbid  # type: ignore[assignment]
-    __delitem__ = _forbid
-    append = _forbid
-    clear = _forbid
-    extend = _forbid
-    insert = _forbid
-    pop = _forbid
-    remove = _forbid
-    reverse = _forbid
-    sort = _forbid  # type: ignore[assignment]
-    __iadd__ = _forbid
-    __imul__ = _forbid
-
-    def __copy__(self) -> list[Any]:
-        return list(self)
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
-        out: list[Any] = []
-        memo[id(self)] = out
-        for item in self:
-            out.append(copy.deepcopy(item, memo))
-        return out
-
-
-class _ReadOnlyDict(dict[Any, Any]):
-    """Read-only `dict` view that rejects in-place mutations during `check`/`choices`."""
-
-    __slots__ = ("_readonly_mode",)
-
-    def __init__(self, items: Iterable[tuple[Any, Any]], mode: str) -> None:
-        super().__init__(items)
-        self._readonly_mode = mode
-
-    def _forbid(self, *_args: Any, **_kwargs: Any) -> NoReturn:
-        _readonly_error(self._readonly_mode)
-
-    __setitem__ = _forbid
-    __delitem__ = _forbid
-    clear = _forbid
-    pop = _forbid  # type: ignore[assignment]
-    popitem = _forbid
-    setdefault = _forbid  # type: ignore[assignment]
-    update = _forbid  # type: ignore[assignment]
-    __ior__ = _forbid  # type: ignore[assignment]
-
-    def __copy__(self) -> dict[Any, Any]:
-        return dict(self)
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> dict[Any, Any]:
-        out: dict[Any, Any] = {}
-        memo[id(self)] = out
-        for k, v in self.items():
-            out[copy.deepcopy(k, memo)] = copy.deepcopy(v, memo)
-        return out
-
-
-class _ReadOnlySet(set[Any]):
-    """Read-only `set` view that rejects in-place mutations during `check`/`choices`."""
-
-    __slots__ = ("_readonly_mode",)
-
-    def __init__(self, items: Iterable[Any], mode: str) -> None:
-        super().__init__(items)
-        self._readonly_mode = mode
-
-    def _forbid(self, *_args: Any, **_kwargs: Any) -> NoReturn:
-        _readonly_error(self._readonly_mode)
-
-    add = _forbid
-    clear = _forbid
-    discard = _forbid
-    pop = _forbid
-    remove = _forbid
-    update = _forbid
-    intersection_update = _forbid
-    difference_update = _forbid
-    symmetric_difference_update = _forbid
-    __ior__ = _forbid
-    __iand__ = _forbid
-    __isub__ = _forbid
-    __ixor__ = _forbid
-
-    def __copy__(self) -> set[Any]:
-        return set(self)
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> set[Any]:
-        out: set[Any] = set()
-        memo[id(self)] = out
-        for item in self:
-            out.add(copy.deepcopy(item, memo))
-        return out
-
-
-def _freeze_state(value: Any, mode: str, _memo: dict[int, Any] | None = None) -> Any:
-    """Recursively wrap built-in mutable containers in read-only subclasses."""
-    vtype = type(value)
-    if vtype is list:
-        memo = {} if _memo is None else _memo
-        vid = id(value)
-        if vid in memo:
-            return memo[vid]
-        ro_list = _ReadOnlyList((), mode)
-        memo[vid] = ro_list
-        for item in value:
-            list.append(ro_list, _freeze_state(item, mode, memo))
-        return ro_list
-    if vtype is dict:
-        memo = {} if _memo is None else _memo
-        vid = id(value)
-        if vid in memo:
-            return memo[vid]
-        ro_dict = _ReadOnlyDict((), mode)
-        memo[vid] = ro_dict
-        for k, v in value.items():
-            dict.__setitem__(ro_dict, k, _freeze_state(v, mode, memo))
-        return ro_dict
-    if vtype is set:
-        return _ReadOnlySet(value, mode)
-    if vtype is tuple:
-        memo = {} if _memo is None else _memo
-        return tuple(_freeze_state(item, mode, memo) for item in value)
-    return value
 
 
 def _state_equals(
@@ -568,11 +427,7 @@ class World(Generic[StateT]):
         services: set[str],
         readonly_mode: str | None = None,
     ) -> None:
-        self._state: StateT = (
-            cast(StateT, _freeze_state(state, readonly_mode))
-            if readonly_mode is not None
-            else state
-        )
+        self._state: StateT = state
         self._readonly_mode: str | None = readonly_mode
         self.step: int = step
         self.seed: int = seed
