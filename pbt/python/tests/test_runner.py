@@ -543,6 +543,146 @@ class TestFailureDb:
         assert err3.minimal_args == (42,)
         assert err3.report is not None and err3.report.runs == 0
 
+    def test_failure_db_lock_protocol_matches_typescript_and_recovers_stale_lock(
+        self, tmp_path: Path, capsys
+    ):
+        import hashlib
+        import re
+        import socket
+        import threading
+
+        # 1. Holding a lock creates an atomic `.lock` directory with `<host[:16]>-<pid>-<16hex>` marker.
+        ff = FailureFile("lock_proto", tmp_path)
+        assert ff.path is not None
+        lock_dir = Path(f"{ff.path}.lock")
+        observed: dict[str, object] = {}
+
+        def _inspect(rows):
+            observed["is_dir"] = lock_dir.is_dir()
+            observed["names"] = os.listdir(lock_dir) if lock_dir.is_dir() else []
+            return rows
+
+        ff.update(_inspect)
+        assert observed["is_dir"] is True, f"expected lock directory at {lock_dir}, got {observed}"
+        host_prefix = hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:16]
+        names = observed["names"]
+        assert isinstance(names, list) and len(names) == 1
+        assert re.match(rf"^{host_prefix}-{os.getpid()}-[0-9a-f]{{16}}$", names[0]), names
+        assert not lock_dir.exists()
+
+        # 2. Stale lock directory left by a crashed TypeScript/Python process on this host is reaped.
+        #    Spawn and join a short-lived child to guarantee a dead PID on this host.
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait(timeout=10)
+        dead_pid = dead.pid
+        stale_lock = Path(f"{tmp_path / sanitize_test_id('stale_owner')}.lock")
+        stale_lock.mkdir()
+        (stale_lock / f"{host_prefix}-{dead_pid}-0123456789abcdef").write_text("", encoding="utf-8")
+
+        err = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                lambda x: (_ for _ in ()).throw(AssertionError("42")) if x == 42 else None,
+                test_id="stale_owner",
+                test_file="stale.py",
+                seed=49,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        assert isinstance(err, PropertyFailureError)
+        assert err.details.saved_path is not None
+        assert "could not save failures" not in capsys.readouterr().err
+        assert not stale_lock.exists()
+        assert (tmp_path / sanitize_test_id("stale_owner")).is_file()
+
+        # 3. Live owner lock directory causes Python to wait until released, then save cleanly.
+        live_lock = Path(f"{tmp_path / sanitize_test_id('live_owner')}.lock")
+        live_lock.mkdir()
+        live_marker = live_lock / f"{host_prefix}-{os.getpid()}-fedcba9876543210"
+        live_marker.write_text("", encoding="utf-8")
+
+        def _release_soon() -> None:
+            time.sleep(0.12)
+            live_marker.unlink(missing_ok=True)
+            live_lock.rmdir()
+
+        releaser = threading.Thread(target=_release_soon)
+        releaser.start()
+        t0 = time.monotonic()
+        err_live = _caught(
+            lambda: check(
+                gen.int(0, 100),
+                lambda x: (_ for _ in ()).throw(AssertionError("42")) if x == 42 else None,
+                test_id="live_owner",
+                test_file="live.py",
+                seed=49,
+                max_runs=1,
+                failure_dir=str(tmp_path),
+                env={},
+            )
+        )
+        elapsed = time.monotonic() - t0
+        releaser.join(timeout=5)
+        assert isinstance(err_live, PropertyFailureError)
+        assert err_live.details.saved_path is not None
+        assert elapsed >= 0.08
+        assert "could not save failures" not in capsys.readouterr().err
+
+        # 4. Real cross-language crash recovery with TypeScript when bun is available.
+        if shutil.which("bun") is not None:
+            cross_dir = tmp_path / "cross_lang_lock"
+            cross_dir.mkdir()
+            ts_crash = (
+                'import { FailureFile } from "./pbt/typescript/src/engine/failure-db.ts";\n'
+                'new FailureFile("parse::date", process.env.PBT_FAILURE_DIR!).update(() => { process.exit(12); });\n'
+            )
+            env_cross = {**os.environ, "PBT_FAILURE_DIR": str(cross_dir), "PYTHONPATH": str(REPO_ROOT / "pbt" / "python" / "src")}
+            p_ts = subprocess.run(["bun", "-e", ts_crash], cwd=str(REPO_ROOT), env=env_cross, capture_output=True, text=True)
+            assert p_ts.returncode == 12
+            # Python must reap the crashed TS lock and save its own row!
+            err_after_ts = _caught(
+                lambda: check(
+                    gen.int(0, 100),
+                    lambda x: (_ for _ in ()).throw(AssertionError("42")) if x == 42 else None,
+                    test_id="parse_date",
+                    test_file="b.py",
+                    seed=49,
+                    max_runs=1,
+                    failure_dir=str(cross_dir),
+                    env={},
+                )
+            )
+            assert isinstance(err_after_ts, PropertyFailureError)
+            assert err_after_ts.details.saved_path is not None
+            assert "could not save failures" not in capsys.readouterr().err
+
+            # Now Python crashes mid-update; TypeScript must reap Python's lock and save!
+            py_crash = (
+                "import os\n"
+                "from tear_pbt.failure_db import FailureFile\n"
+                "FailureFile('parse_date', os.environ['PBT_FAILURE_DIR']).update(lambda _rows: os._exit(11))\n"
+            )
+            p_py = subprocess.run([sys.executable, "-c", py_crash], cwd=str(REPO_ROOT), env=env_cross, capture_output=True, text=True)
+            assert p_py.returncode == 11
+            ts_save = (
+                'import { gen, property } from "./pbt/typescript/src/index.ts";\n'
+                'try {\n'
+                '  property(gen.int({ min: 0, max: 100 }), (x) => { if (x === 42) throw new Error("bug"); })\n'
+                '    .check({ testId: "parse::date", testFile: "a.ts", seed: 49n, maxRuns: 1 });\n'
+                '} catch (e) {}\n'
+            )
+            p_ts2 = subprocess.run(["bun", "-e", ts_save], cwd=str(REPO_ROOT), env=env_cross, capture_output=True, text=True)
+            assert p_ts2.returncode == 0, p_ts2.stdout + p_ts2.stderr
+            assert "could not save failures" not in p_ts2.stderr
+            saved_rows = [
+                json.loads(ln)
+                for ln in (cross_dir / sanitize_test_id("parse_date")).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert {r["testId"] for r in saved_rows} == {"parse_date", "parse::date"}
+
 
 class TestReports:
     def test_format_value_full_depth_and_cycles(self):
@@ -1172,6 +1312,7 @@ class TestRegressionEdgeCases:
                 g,
                 property_fn,
                 test_id="options-merge-test",
+                test_file="options.py",
                 seed=49,
                 max_runs=1,
                 failure_dir="none",
@@ -1185,6 +1326,7 @@ class TestRegressionEdgeCases:
 
         opts = PropertyOptions(
             test_id="options-merge-test",
+            test_file="options.py",
             seed=1,
             max_runs=1,
             failure_dir="none",

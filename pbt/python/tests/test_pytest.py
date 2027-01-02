@@ -547,3 +547,213 @@ def test_pytest_replay_command_from_subdir_and_module_invocation(tmp_path: Path)
         out_bin = res_bin.stdout + res_bin.stderr
         assert "Replay natively:" in out_bin, out_bin
         assert re.search(r"Replay natively:\s+PBT_REPLAY=\S+\s+pytest\s+test_sub\.py::test_simple", out_bin), out_bin
+
+
+def test_pytest_settings_env_preserves_identity_and_isolation(tmp_path: Path) -> None:
+    import json
+
+    # 1. @settings(env=dict(os.environ)) across two files keeps pytest node ID, testFile, and replay command.
+    db = tmp_path / "db"
+    for item in ("a", "b"):
+        (tmp_path / f"test_{item}.py").write_text(
+            "import os\n"
+            "from tear_pbt import given, gen, settings\n"
+            "\n"
+            "@settings(env=dict(os.environ))\n"
+            "@given(gen.int(0, 100))\n"
+            "def test_price(x: int) -> None:\n"
+            f"    assert {'x != 42' if item == 'a' else 'x <= 100'}\n",
+            encoding="utf-8",
+        )
+
+    res_a = _run_pytest_subprocess(
+        ["-q", "test_a.py"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(db), "PBT_SEED": "49", "PBT_MAX_RUNS": "1"},
+    )
+    out_a = res_a.stdout + res_a.stderr
+    assert res_a.returncode != 0, out_a
+    m_a = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(\S+)",
+        out_a,
+    )
+    assert m_a is not None, f"expected pytest replay command, got:\n{out_a}"
+    tok_a, target_a = m_a.group(1), m_a.group(2)
+    assert target_a == "test_a.py::test_price", target_a
+
+    # Saved row carries testFile == "test_a.py".
+    saved_rows = [
+        json.loads(ln)
+        for f in db.glob("*.jsonl")
+        for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [(r["testId"], r.get("testFile")) for r in saved_rows] == [("test_price", "test_a.py")]
+
+    # Token for test_a.py is rejected when replayed against test_b.py.
+    res_wrong = _run_pytest_subprocess(
+        ["-q", "test_b.py"],
+        cwd=tmp_path,
+        extra_env={"PBT_REPLAY": tok_a, "PBT_FAILURE_DIR": "none"},
+    )
+    assert res_wrong.returncode != 0
+    assert "this token belongs to" in (res_wrong.stdout + res_wrong.stderr)
+
+    # Passing test_b.py on seed 1 must NOT prune test_a.py's saved failure; test_a.py still replays 42!
+    res_b = _run_pytest_subprocess(
+        ["-q", "test_b.py"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(db), "PBT_SEED": "1", "PBT_MAX_RUNS": "1"},
+    )
+    assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+    assert len(list(db.glob("*.jsonl"))) == 1
+
+    res_a2 = _run_pytest_subprocess(
+        ["-q", "test_a.py"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(db), "PBT_SEED": "1", "PBT_MAX_RUNS": "1"},
+    )
+    assert res_a2.returncode != 0, res_a2.stdout + res_a2.stderr
+    assert "    42" in (res_a2.stdout + res_a2.stderr)
+
+    # 2. @settings(env=os.environ) with parametrize keeps parameter IDs distinct!
+    modes_db = tmp_path / "modes_db"
+    (tmp_path / "test_modes.py").write_text(
+        "import os\n"
+        "import pytest\n"
+        "from tear_pbt import given, gen, settings\n"
+        "\n"
+        "@pytest.mark.parametrize('mode', ('broken', 'working'))\n"
+        "@settings(env=os.environ)\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_price(mode: str, x: int) -> None:\n"
+        "    assert not (mode == 'broken' and x == 42)\n",
+        encoding="utf-8",
+    )
+    r_m1 = _run_pytest_subprocess(
+        ["-q", "test_modes.py"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(modes_db), "PBT_SEED": "49", "PBT_MAX_RUNS": "1"},
+    )
+    assert r_m1.returncode != 0, r_m1.stdout + r_m1.stderr
+    assert "1 failed, 1 passed" in r_m1.stdout
+    mode_rows = [
+        json.loads(ln)
+        for f in modes_db.glob("*.jsonl")
+        for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [(r["testId"], r.get("testFile")) for r in mode_rows] == [
+        ("test_price[broken]", "test_modes.py")
+    ]
+    # Seed 1 must still replay broken at 42!
+    r_m2 = _run_pytest_subprocess(
+        ["-q", "test_modes.py"],
+        cwd=tmp_path,
+        extra_env={"PBT_FAILURE_DIR": str(modes_db), "PBT_SEED": "1", "PBT_MAX_RUNS": "1"},
+    )
+    assert r_m2.returncode != 0, r_m2.stdout + r_m2.stderr
+    assert "1 failed, 1 passed" in r_m2.stdout
+
+    # 3. Partial override dict @settings(env={"PBT_SEED": "49", "PBT_MAX_RUNS": "1"}) STILL keeps pytest identity!
+    partial_db = tmp_path / "partial_db"
+    (tmp_path / "test_partial.py").write_text(
+        "import pytest\n"
+        "from tear_pbt import given, gen, settings\n"
+        "\n"
+        "@pytest.mark.parametrize('mode', ('broken', 'working'))\n"
+        "@settings(env={'PBT_SEED': '49', 'PBT_MAX_RUNS': '1'}, failure_dir="
+        + repr(str(partial_db))
+        + ")\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_partial_env(mode: str, x: int) -> None:\n"
+        "    assert not (mode == 'broken' and x == 42)\n",
+        encoding="utf-8",
+    )
+    r_p = _run_pytest_subprocess(["-q", "test_partial.py"], cwd=tmp_path)
+    out_p = r_p.stdout + r_p.stderr
+    assert r_p.returncode != 0, out_p
+    assert "1 failed, 1 passed" in r_p.stdout
+    assert re.search(
+        r"Replay natively:\s+PBT_REPLAY=\S+\s+(?:python3\s+-m\s+)?pytest\s+'?test_partial\.py::test_partial_env\[broken\]'?",
+        out_p,
+    ), out_p
+    partial_rows = [
+        json.loads(ln)
+        for f in partial_db.glob("*.jsonl")
+        for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [(r["testId"], r.get("testFile")) for r in partial_rows] == [
+        ("test_partial_env[broken]", "test_partial.py")
+    ]
+
+
+def test_pytest_inherited_method_from_subdir_and_xdist_module_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tear_pbt.runner import _pytest_runner_prefix
+
+    # 1. Inherited test method defined in helpers.py, collected from specs/test_inherited.py while cwd is specs/.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    specs = tmp_path / "specs"
+    specs.mkdir()
+    (specs / "helpers.py").write_text(
+        "from tear_pbt import given, gen, settings\n"
+        "class Common:\n"
+        "    @given(gen.int(0, 100))\n"
+        "    @settings(seed=49, max_runs=1)\n"
+        "    def test_price(self, x: int) -> None:\n"
+        "        assert x != 42\n",
+        encoding="utf-8",
+    )
+    (specs / "test_inherited.py").write_text(
+        "from helpers import Common\n"
+        "class TestLocal(Common):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    res_inh = _run_pytest_subprocess(
+        ["-q", "test_inherited.py"],
+        cwd=specs,
+        extra_env={"PBT_FAILURE_DIR": "none"},
+    )
+    out_inh = res_inh.stdout + res_inh.stderr
+    assert res_inh.returncode != 0, out_inh
+    m_inh = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        out_inh,
+    )
+    assert m_inh is not None, out_inh
+    tok_inh = m_inh.group(1)
+    target_inh = shlex.split(m_inh.group(2).strip())
+    assert target_inh == ["test_inherited.py::TestLocal::test_price"], target_inh
+
+    replay_inh = _run_pytest_subprocess(
+        target_inh,
+        cwd=specs,
+        extra_env={"PBT_REPLAY": tok_inh, "PBT_FAILURE_DIR": "none"},
+    )
+    assert replay_inh.returncode != 0, replay_inh.stdout + replay_inh.stderr
+    assert "collected 1 item" in replay_inh.stdout
+    assert "1 failed" in replay_inh.stdout
+
+    # 2. xdist worker launched by `python3 -m pytest -n ...` has PYTEST_XDIST_WORKER set,
+    #    sys.argv=['-c'], no __main__.__spec__, and cwd on sys.path -> must print `python3 -m pytest`.
+    class _FakeMain:
+        __spec__ = None
+
+    monkeypatch.setitem(sys.modules, "__main__", _FakeMain())
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr(sys, "path", [str(specs), str(tmp_path), "/usr/lib/python"])
+    assert _pytest_runner_prefix() == "python3 -m pytest"
+
+    monkeypatch.setattr(sys, "path", ["", str(specs)])
+    assert _pytest_runner_prefix() == "python3 -m pytest"
+
+    # Without cwd on sys.path in xdist worker (bare `pytest -n ...`), keeps bare `pytest`.
+    monkeypatch.setattr(sys, "path", [str(specs), "/usr/lib/python"])
+    assert _pytest_runner_prefix() == "pytest"

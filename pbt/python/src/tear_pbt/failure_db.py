@@ -8,17 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import sys
 import threading
 import time
 from typing import Any, TypeVar
-
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    _fcntl = None
 
 from ._core import (
     CoreError,
@@ -229,6 +225,17 @@ def _remove_empty_lock(lock: Path) -> None:
             raise
 
 
+def _retry_sharing_violation(work: Callable[[], None]) -> None:
+    for attempt in range(1, _LOCK_ATTEMPTS + 1):
+        try:
+            work()
+            return
+        except OSError as err:
+            if attempt >= _LOCK_ATTEMPTS or not _is_sharing_violation(err):
+                raise
+            time.sleep(0.01)
+
+
 def _reap_failure_lock(lock: Path, host_hash: str) -> None:
     try:
         names = os.listdir(lock)
@@ -251,6 +258,9 @@ def _reap_failure_lock(lock: Path, host_hash: str) -> None:
             pass
         except PermissionError:
             return
+        except OSError as err:
+            if err.errno != errno.ESRCH:
+                return
         (lock / marker).unlink()
         _remove_empty_lock(lock)
     except OSError as err:
@@ -262,7 +272,7 @@ def _with_dir_lock(path: Path, work: Callable[[], T]) -> T:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = Path(f"{path}.lock")
     host_hash = hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()
-    nonce = os.urandom(8).hex()
+    nonce = secrets.token_hex(8)
     marker = f"{host_hash[:16]}-{os.getpid()}-{nonce}"
     staged = lock.parent / f".lock-{os.getpid()}-{nonce}"
     staged.mkdir()
@@ -287,52 +297,17 @@ def _with_dir_lock(path: Path, work: Callable[[], T]) -> T:
     finally:
         if acquired:
             try:
-                (lock / marker).unlink(missing_ok=True)
-                _remove_empty_lock(lock)
+                _retry_sharing_violation(lambda: (lock / marker).unlink(missing_ok=True))
+                _retry_sharing_violation(lambda: _remove_empty_lock(lock))
             except OSError as err:
                 _warn_io("release saved-failure lock at", lock, err)
         else:
             shutil.rmtree(staged, ignore_errors=True)
 
 
-def _with_flock(path: Path, work: Callable[[], T]) -> T:
-    assert _fcntl is not None
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = Path(f"{path}.lock")
-    while True:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
-            try:
-                st_path = os.stat(lock_path)
-                st_fd = os.fstat(fd)
-            except FileNotFoundError:
-                os.close(fd)
-                continue
-            if st_path.st_ino != st_fd.st_ino or st_path.st_dev != st_fd.st_dev:
-                os.close(fd)
-                continue
-            try:
-                return work()
-            finally:
-                try:
-                    os.unlink(lock_path)
-                except FileNotFoundError:
-                    pass
-                os.close(fd)
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-
-
 def _with_failure_lock(path: Path, work: Callable[[], T]) -> T:
     tlock = _thread_lock_for(path)
     with tlock:
-        if _fcntl is not None:
-            return _with_flock(path, work)
         return _with_dir_lock(path, work)
 
 
