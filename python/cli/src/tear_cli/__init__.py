@@ -144,23 +144,34 @@ def _candidate_script_dirs() -> list[Path]:
     return dirs
 
 
+def _resolve_existing_path(raw: str | Path) -> Path | None:
+    """Resolve an existing path following symlinks before collapsing `..`."""
+    try:
+        return Path(raw).resolve(strict=True)
+    except OSError:
+        return None
+
+
 def _resolve_override(raw: str) -> Path:
     has_sep = os.sep in raw or (os.altsep is not None and os.altsep in raw)
     if has_sep:
-        candidate = Path(os.path.abspath(raw))
-        if not _is_executable_file(candidate):
+        candidate = _resolve_existing_path(raw)
+        if candidate is None or not _is_executable_file(candidate):
+            display = candidate if candidate is not None else raw
             raise FileNotFoundError(
-                f"TEAR_BIN points to a missing or non-executable file: {candidate}"
+                f"TEAR_BIN points to a missing or non-executable file: {display}"
             )
         return candidate
 
-    local_candidate = Path(os.path.abspath(raw))
-    if _is_executable_file(local_candidate):
+    local_candidate = _resolve_existing_path(raw)
+    if local_candidate is not None and _is_executable_file(local_candidate):
         return local_candidate
 
     found = shutil.which(raw)
     if found:
-        return Path(os.path.abspath(found))
+        resolved_found = _resolve_existing_path(found)
+        if resolved_found is not None and _is_executable_file(resolved_found):
+            return resolved_found
 
     raise FileNotFoundError(f"TEAR_BIN points to a missing or non-executable file: {raw}")
 
@@ -184,14 +195,27 @@ def binary_path() -> Path:
     exe = _exe_name()
     searched: list[Path] = []
     for directory in _candidate_script_dirs():
-        candidate = Path(os.path.abspath(directory / exe))
-        searched.append(candidate)
-        if _is_executable_file(candidate):
-            return candidate
+        raw_candidate = directory / exe
+        if ".." in raw_candidate.parts:
+            resolved_candidate = _resolve_existing_path(raw_candidate)
+            searched.append(
+                resolved_candidate
+                if resolved_candidate is not None
+                else Path(os.path.abspath(raw_candidate))
+            )
+            if resolved_candidate is not None and _is_executable_file(resolved_candidate):
+                return resolved_candidate
+        else:
+            candidate = Path(os.path.abspath(raw_candidate))
+            searched.append(candidate)
+            if _is_executable_file(candidate):
+                return candidate
 
     found = shutil.which(exe)
     if found:
-        return Path(os.path.abspath(found))
+        resolved_found = _resolve_existing_path(found)
+        if resolved_found is not None and _is_executable_file(resolved_found):
+            return resolved_found
 
     searched_str = ", ".join(str(p) for p in searched)
     raise FileNotFoundError(
