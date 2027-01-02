@@ -279,22 +279,23 @@ pub fn coverage_summary_lines(coverage: &Value) -> Vec<String> {
 pub fn test_help() -> String {
     format!(
         "\
-tear test — run tests: single-host tests, deterministic systems and components, Rust hosts
+tear test — run tests: single-host tests, deterministic systems and components, Rust and Python hosts
 
 USAGE:
   tear test [TARGET...] [TEST...] [OPTIONS]
   tear test <TARGET> --test <TEST> --replay <TOKEN> [OPTIONS]
   tear test <TARGET> --test <TEST> --shrink <TOKEN> [OPTIONS]
 
-TARGET is a *.tear.ts test file, a *.system.ts system, a *.tear.tsx component, a Rust crate
-(its Cargo.toml or directory, which must depend on tear-host), or --host '<cmd>' for any host
-command. A positional that isn't a target filters test ids; --test names one that could also be
-a path. With none named, tear finds the tests, systems and crates around the current directory
-(and the repository's examples/).
+TARGET is a *.tear.ts or *.tear.py (or any .py) test file, a *.system.ts system, a *.tear.tsx
+component, a folder of tests, a Rust crate (its Cargo.toml or directory, which must depend on
+tear-host), or --host '<cmd>' for any host command. A positional that isn't a target filters
+test ids; --test names one that could also be a path. With none named, tear finds the tests,
+systems and crates around the current directory (and the repository's examples/).
 
-A *.tear.ts file's host is a Bun process running @tear/mbt's host role; a system or component
-runs one process per host plus a driver process for its test; a Rust crate's binary is built
-and run as the host.
+A *.tear.ts file's host is a Bun process running @tear/mbt's host role; a Python file runs
+directly with the active virtual environment or python3 (override with TEAR_PYTHON); a system
+or component runs one process per host plus a driver process for its test; a Rust crate's
+binary is built and run as the host.
 
 OPTIONS:
   --runs <N>          Trials in a batch; with --seeds, trials for each seed (default: 50)
@@ -351,6 +352,8 @@ OPTIONS:
   -h, --help          Print human-readable help
 
 ENVIRONMENT:
+  TEAR_PYTHON           Python interpreter for *.tear.py / .py targets (default: VIRTUAL_ENV,
+                        sibling venv, or python3 on PATH)
   TEAR_CALL_TIMEOUT_MS  Per-call host reply timeout in milliseconds (default: 10000, max: 86400000)
   TEAR_OPEN_TIMEOUT_MS  Timeout for a fresh host's first open in milliseconds (default: 120000,
                         max: 86400000)

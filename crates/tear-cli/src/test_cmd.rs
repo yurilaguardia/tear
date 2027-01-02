@@ -1,14 +1,15 @@
 //! `tear test`: runs tests. Each target (a *.tear.ts file, a system or component, a Rust crate,
 //! or a host command) is listed once, then its tests run in parallel up to `--jobs`.
 
+use super::python_host::PythonHost;
 use super::rust_host::CrateHost;
 use super::system_cmd::{data_dir, max_steps_flag, SystemFile, SystemMode, SystemOpts};
 use super::test_format as fmt;
 use super::test_targets::{self, Target};
 use super::ts_worker::{MbtCliResolver, TsFileWorker};
 use crate::output::{
-    badge_with_masked, shell_flag_word, shell_flag_word_posix, CliError, CliResult, GlobalFlags,
-    Outcome, Verdict,
+    badge_with_masked, shell_flag_word, shell_flag_word_posix, shell_word, shell_word_posix,
+    CliError, CliResult, GlobalFlags, Outcome, Verdict,
 };
 use crate::time_budget::{self, Budget};
 use serde_json::{json, Value};
@@ -136,6 +137,10 @@ enum PlanKind {
         bin: PathBuf,
         test: TestInfo,
     },
+    Python {
+        host: Arc<PythonHost>,
+        test: TestInfo,
+    },
     Host {
         command: String,
         test: TestInfo,
@@ -156,6 +161,7 @@ impl Plan {
             PlanKind::System(sys) => sys.processes(),
             PlanKind::Ts { test, .. }
             | PlanKind::Crate { test, .. }
+            | PlanKind::Python { test, .. }
             | PlanKind::Host { test, .. } => test.process_count(),
             PlanKind::Listen { .. } => 0,
         }
@@ -167,6 +173,7 @@ impl Plan {
     fn posix_target(&self) -> Cow<'_, str> {
         match &self.kind {
             PlanKind::Host { command, .. } => Cow::Owned(shell_flag_word_posix("--host", command)),
+            PlanKind::Python { host, .. } => Cow::Owned(shell_word_posix(host.display())),
             PlanKind::Ts { .. }
             | PlanKind::Crate { .. }
             | PlanKind::System(_)
@@ -205,7 +212,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     }
     if targets.is_empty() {
         return Err(CliError::new(
-            "no tests found; name a *.tear.ts, *.system.ts or *.tear.tsx file, a Rust crate, or --host '<cmd>'",
+            "no tests found; name a *.tear.ts, *.tear.py, *.system.ts or *.tear.tsx file, a folder, a Rust crate, or --host '<cmd>'",
         ));
     }
     if opts.listen.is_some() && targets.iter().any(Target::is_system) {
@@ -235,6 +242,7 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     for plan in &plans {
         if let PlanKind::Ts { test, .. }
         | PlanKind::Crate { test, .. }
+        | PlanKind::Python { test, .. }
         | PlanKind::Host { test, .. }
         | PlanKind::Listen { test } = &plan.kind
         {
@@ -794,6 +802,29 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                     }
                 }
             }
+            Target::Python(path) => {
+                let host = Arc::new(PythonHost::load(path)?);
+                let mut single =
+                    SingleTest::process(host.command()).with_no_namespaces(opts.no_namespaces);
+                let described = test_targets::describe(single.host_mut())
+                    .map_err(|e| host.describe_error(e))?;
+                if described.is_empty() {
+                    return Err(CliError::new(format!(
+                        "{}: no tests found (call serve_tests(...))",
+                        host.display()
+                    )));
+                }
+                for test in select(&described, filters) {
+                    plans.push(Plan {
+                        id: test.id.clone(),
+                        target: shell_word(host.display()),
+                        kind: PlanKind::Python {
+                            host: Arc::clone(&host),
+                            test,
+                        },
+                    });
+                }
+            }
             Target::HostCommand(command) => {
                 let mut single = SingleTest::process(test_targets::host_command(command)?)
                     .with_no_namespaces(opts.no_namespaces);
@@ -878,6 +909,7 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
         let test = match &plan.kind {
             PlanKind::Ts { test, .. }
             | PlanKind::Crate { test, .. }
+            | PlanKind::Python { test, .. }
             | PlanKind::Host { test, .. }
             | PlanKind::Listen { test } => test,
             PlanKind::System(_) => {
@@ -904,6 +936,17 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
         PlanKind::Crate { host, bin, test } => {
             let mut single =
                 SingleTest::process(host.command(bin)).with_no_namespaces(opts.no_namespaces);
+            if opts.host_stderr {
+                single
+                    .host_mut()
+                    .link_mut()
+                    .echo_output(Some(format!("[host {}] ", test.id)));
+            }
+            run_linked(single, plan, test, opts, &budget)
+        }
+        PlanKind::Python { host, test } => {
+            let mut single =
+                SingleTest::process(host.command()).with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -1029,9 +1072,13 @@ fn run_linked<L: HostLink>(
     let bug = opts.bug_for(test);
     let cfg = opts.batch_config(test, bug.clone(), budget)?;
     let posix_target = plan.posix_target();
+    let json_target = match &plan.kind {
+        PlanKind::Python { host, .. } => host.display(),
+        _ => &posix_target,
+    };
     let report_target = fmt::ReportTarget {
         human: &plan.target,
-        json: &posix_target,
+        json: json_target,
     };
     match &opts.mode {
         Mode::Guided => {

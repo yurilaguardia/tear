@@ -9,6 +9,7 @@ mod init;
 mod output;
 mod pbt_cmd;
 mod pin_cmd;
+mod python_host;
 mod recording;
 mod rust_host;
 mod skill_cmd;
@@ -31,8 +32,8 @@ USAGE:
   tear <COMMAND> [OPTIONS]
 
 COMMANDS:
-  test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
-            and host commands (guided, --replay, --shrink, --record)
+  test      Run tests: *.tear.ts and *.tear.py files, *.system.ts systems, *.tear.tsx components,
+            folders, Rust crates and host commands (guided, --replay, --shrink, --record)
   export    Compile a replay token (tpbt1_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
   pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
   view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video

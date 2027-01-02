@@ -1,7 +1,9 @@
-//! What `tear test` runs: test files (*.tear.ts), systems and components (*.system.ts,
-//! *.tear.tsx), Rust crates that depend on `tear-host`, and host commands given with --host.
+//! What `tear test` runs: test files (*.tear.ts, *.tear.py, or any explicit .py), systems and
+//! components (*.system.ts, *.tear.tsx), folders, Rust crates that depend on `tear-host`, and
+//! host commands given with --host.
 
 use crate::output::{with_stack, CliResult};
+use crate::python_host::is_python_test_name;
 use crate::rust_host::{is_crate_target, CrateHost};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ pub enum Target {
     System(PathBuf),
     /// A Rust crate whose binary serves tests through `tear-host`.
     Crate(PathBuf),
+    /// A Python test file (`*.tear.py`, or any explicit `.py` file).
+    Python(PathBuf),
     /// Any host command (`--host '<cmd>'`).
     HostCommand(String),
 }
@@ -37,12 +41,12 @@ pub struct Selection {
 }
 
 /// Splits positionals into targets and test ids: a positional that exists on disk or ends in
-/// `.ts`, `.tsx`, `.jsx` or `Cargo.toml` is a target, anything else filters test ids.
+/// `.ts`, `.tsx`, `.jsx`, `.py` or `Cargo.toml` is a target, anything else filters test ids.
 pub fn split_args(positionals: &[String]) -> CliResult<Selection> {
     let mut out = Selection::default();
     for arg in positionals {
         if names_a_target(arg) {
-            out.targets.push(target_of(Path::new(arg))?);
+            out.targets.extend(targets_of(Path::new(arg))?);
         } else {
             out.tests.push(arg.clone());
         }
@@ -56,34 +60,40 @@ fn names_a_target(arg: &str) -> bool {
         || arg.ends_with(".ts")
         || arg.ends_with(".tsx")
         || arg.ends_with(".jsx")
+        || arg.ends_with(".py")
         || arg.ends_with("Cargo.toml")
 }
 
-fn target_of(path: &Path) -> CliResult<Target> {
+fn targets_of(path: &Path) -> CliResult<Vec<Target>> {
     if path.is_dir() {
-        if is_crate_target(path) {
-            return Ok(Target::Crate(path.join("Cargo.toml")));
+        let mut found = Vec::new();
+        find_files(path, 4, &mut found);
+        if found.is_empty() {
+            return Err(crate::output::CliError::new(format!(
+                "{}: no tests found (expected *.tear.ts, *.tear.py, *.system.ts, *.tear.tsx files or a Rust crate depending on tear-host)",
+                path.display()
+            )));
         }
-        return Err(crate::output::CliError::new(format!(
-            "{}: not a test, a system or a Rust crate (it has no Cargo.toml depending on tear-host)",
-            path.display()
-        )));
+        return Ok(found);
     }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
     if name == "Cargo.toml" {
-        return Ok(Target::Crate(path.to_path_buf()));
+        return Ok(vec![Target::Crate(path.to_path_buf())]);
     }
     if name.ends_with(".system.ts") || name.ends_with(".tear.tsx") || name.ends_with(".tear.jsx") {
-        return Ok(Target::System(path.to_path_buf()));
+        return Ok(vec![Target::System(path.to_path_buf())]);
     }
     if name.ends_with(".tear.ts") {
-        return Ok(Target::TestFile(path.to_path_buf()));
+        return Ok(vec![Target::TestFile(path.to_path_buf())]);
+    }
+    if name.ends_with(".py") {
+        return Ok(vec![Target::Python(path.to_path_buf())]);
     }
     Err(crate::output::CliError::new(format!(
-        "{}: not a test file; tear test runs *.tear.ts, *.system.ts, *.tear.tsx files and Rust crates",
+        "{}: not a test file; tear test runs *.tear.ts, *.tear.py (or any .py file), *.system.ts, *.tear.tsx files, folders and Rust crates",
         path.display()
     )))
 }
@@ -130,8 +140,15 @@ pub fn discover() -> CliResult<Vec<Target>> {
     Ok(found)
 }
 
-fn skipped_dir(name: &str) -> bool {
-    name.starts_with('.') || matches!(name, "node_modules" | "target" | "fixtures" | "alpha")
+fn skipped_dir(path: &Path, name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "fixtures" | "alpha" | "__pycache__" | "venv"
+        )
+        || name.ends_with(".egg-info")
+        || path.join("pyvenv.cfg").is_file()
+        || path.join("conda-meta").is_dir()
 }
 
 fn find_files(dir: &Path, depth: usize, out: &mut Vec<Target>) {
@@ -142,13 +159,13 @@ fn find_files(dir: &Path, depth: usize, out: &mut Vec<Target>) {
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
-            if depth > 0 && !skipped_dir(&e.file_name().to_string_lossy()) {
+            if depth > 0 && !skipped_dir(&path, &name) {
                 find_files(&path, depth - 1, out);
             }
             continue;
         }
-        let name = e.file_name().to_string_lossy().into_owned();
         let target = if name.ends_with(".system.ts")
             || name.ends_with(".tear.tsx")
             || name.ends_with(".tear.jsx")
@@ -156,6 +173,10 @@ fn find_files(dir: &Path, depth: usize, out: &mut Vec<Target>) {
             Target::System(path)
         } else if name.ends_with(".tear.ts") {
             Target::TestFile(path)
+        } else if is_python_test_name(&name) {
+            Target::Python(path)
+        } else if name == "Cargo.toml" && is_crate_target(&path) {
+            Target::Crate(path)
         } else {
             continue;
         };
@@ -177,7 +198,8 @@ impl PartialEq for Target {
         match (self, other) {
             (Self::TestFile(a), Self::TestFile(b))
             | (Self::System(a), Self::System(b))
-            | (Self::Crate(a), Self::Crate(b)) => a == b,
+            | (Self::Crate(a), Self::Crate(b))
+            | (Self::Python(a), Self::Python(b)) => a == b,
             (Self::HostCommand(a), Self::HostCommand(b)) => a == b,
             _ => false,
         }
@@ -323,6 +345,59 @@ mod tests {
         assert!(is_system_file(Path::new("a.system.ts")));
         assert!(is_system_file(Path::new("a.tear.tsx")));
         assert!(split_args(&["a.app.ts".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn python_files_and_folders_discover_safely() {
+        let s = split_args(&["app.tear.py".to_owned(), "custom.py".to_owned()]).unwrap();
+        assert_eq!(
+            s.targets,
+            [
+                Target::Python(PathBuf::from("app.tear.py")),
+                Target::Python(PathBuf::from("custom.py")),
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("a.tear.py", "");
+        write("b.tear.ts", "");
+        write(
+            "rust_ok/Cargo.toml",
+            "[dependencies]\ntear-host = \"0.1\"\n",
+        );
+        write("rust_plain/Cargo.toml", "[dependencies]\nserde = \"1\"\n");
+        write("helper.py", "");
+        write("test_app.py", "");
+        write("app_test.py", "");
+        write("test_tear.py", "");
+        write(".hidden.tear.py", "");
+        write(".venv/skip.tear.py", "");
+        write("venv/skip.tear.py", "");
+        write("custom_env/pyvenv.cfg", "home = /usr/bin\n");
+        write("custom_env/skip.tear.py", "");
+        std::fs::create_dir_all(root.join("conda_env/conda-meta")).unwrap();
+        write("conda_env/skip.tear.py", "");
+        write("__pycache__/skip.tear.py", "");
+        write("demo.egg-info/skip.tear.py", "");
+
+        let found = split_args(&[root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(
+            found.targets,
+            [
+                Target::Python(root.join("a.tear.py")),
+                Target::TestFile(root.join("b.tear.ts")),
+                Target::Crate(root.join("rust_ok/Cargo.toml")),
+            ]
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(split_args(&[empty.path().to_string_lossy().into_owned()]).is_err());
     }
 
     #[test]
