@@ -13,15 +13,6 @@ const PY_NAMES: &[&str] = if cfg!(windows) {
     &["python3", "python"]
 };
 
-const SETUP_MARKER: &str = "__tear_python_ready__";
-const SETUP_CHECK: &str = "\
-import sys
-print('\\n__tear_python_ready__', flush=True)
-if sys.path[:1] == ['']:
-    sys.path.pop(0)
-from tear_host import serve_tests
-";
-
 pub fn is_python_test_os_name(name: &OsStr) -> bool {
     if let Some(s) = name.to_str() {
         return !s.starts_with('.') && s.ends_with(".tear.py");
@@ -64,36 +55,11 @@ fn display_python_path_in(path: &Path, cwd: Option<&Path>) -> String {
     }
 }
 
-/// Result of probing Python + `tear_host` once, without searching `cwd` or test folders.
-pub enum PythonSetup {
-    Ready(PathBuf),
-    MissingTearHost { python: PathBuf, reason: String },
-}
-
-impl PythonSetup {
-    pub fn for_script(&self, script: &Path) -> Result<&Path, &String> {
-        match self {
-            Self::Ready(python) => Ok(python),
-            Self::MissingTearHost { python, .. } if has_local_tear_host(script) => Ok(python),
-            Self::MissingTearHost { reason, .. } => Err(reason),
-        }
-    }
-}
-
-fn has_local_tear_host(script: &Path) -> bool {
-    if std::env::var_os("PYTHONSAFEPATH").is_some_and(|value| !value.is_empty()) {
-        return false;
-    }
-    let resolved = std::fs::canonicalize(script).unwrap_or_else(|_| script.to_path_buf());
-    let dir = resolved.parent().unwrap_or(Path::new("."));
-    dir.join("tear_host.py").is_file() || dir.join("tear_host/__init__.py").is_file()
-}
-
-/// Probes once whether Python and `tear_host` are available in the environment.
-pub fn check_python_setup() -> Result<PythonSetup, String> {
+/// Probes once whether Python can start, without importing any modules.
+pub fn check_python_setup() -> Result<PathBuf, String> {
     let python = resolve_python().map_err(|err| err.message)?;
     let timeout = default_call_timeout();
-    let Some(out) = crate::doctor::run_with_timeout(&python, &["-c", SETUP_CHECK], timeout)
+    let Some(out) = crate::doctor::run_with_timeout(&python, &["-c", "pass"], timeout)
         .map_err(|err| format!("can't run Python ({}): {err}", python.display()))?
     else {
         return Err(format!(
@@ -103,35 +69,24 @@ pub fn check_python_setup() -> Result<PythonSetup, String> {
         ));
     };
     if out.status.success() {
-        return Ok(PythonSetup::Ready(python));
+        return Ok(python);
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let python_started = stdout.lines().any(|line| line == SETUP_MARKER);
-    let reason = if is_missing_tear_host(&stderr) {
-        missing_tear_host_msg(&python)
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
     } else {
-        let fallback = stdout.replace(SETUP_MARKER, "");
-        let detail = if stderr.trim().is_empty() {
-            fallback.trim()
-        } else {
-            stderr.trim()
-        };
-        if detail.is_empty() {
-            format!(
-                "can't run Python ({}): exited with {}",
-                python.display(),
-                out.status
-            )
-        } else {
-            format!("can't run Python ({}): {detail}", python.display())
-        }
+        stderr.trim()
     };
-    if python_started {
-        Ok(PythonSetup::MissingTearHost { python, reason })
+    Err(if detail.is_empty() {
+        format!(
+            "can't run Python ({}): exited with {}",
+            python.display(),
+            out.status
+        )
     } else {
-        Err(reason)
-    }
+        format!("can't run Python ({}): {detail}", python.display())
+    })
 }
 
 fn format_setup_timeout(d: Duration) -> String {
@@ -172,13 +127,13 @@ impl PythonHost {
         })
     }
 
+    pub fn missing_tear_host_reason(&self, err: &str) -> Option<String> {
+        is_missing_tear_host(err).then(|| missing_tear_host_msg(&self.python))
+    }
+
     pub fn describe_error(&self, err: String) -> CliError {
-        if is_missing_tear_host(&err) {
-            return CliError::new(format!(
-                "{}: {}",
-                self.display,
-                missing_tear_host_msg(&self.python)
-            ));
+        if let Some(reason) = self.missing_tear_host_reason(&err) {
+            return CliError::new(format!("{}: {reason}", self.display));
         }
         if err.contains("exited with exit status: 0 before replying") {
             return CliError::new(format!(
@@ -190,8 +145,27 @@ impl PythonHost {
     }
 }
 
-fn is_missing_tear_host(s: &str) -> bool {
-    s.contains("No module named 'tear_host'") || s.contains("No module named \"tear_host\"")
+fn is_missing_tear_host(err: &str) -> bool {
+    let Some((first_line, output)) = err.split_once("\nhost output (last ") else {
+        return false;
+    };
+    if !first_line.contains("host exited ")
+        || !first_line.ends_with(" before replying")
+        || first_line.contains("exit status: 0")
+        || first_line.contains("exit code: 0")
+        || !output.contains("Traceback (most recent call last):")
+    {
+        return false;
+    }
+    matches!(
+        output.trim_end().lines().last().map(str::trim),
+        Some(
+            "ModuleNotFoundError: No module named 'tear_host'"
+                | "ModuleNotFoundError: No module named \"tear_host\""
+                | "ImportError: No module named 'tear_host'"
+                | "ImportError: No module named \"tear_host\""
+        )
+    )
 }
 
 fn missing_tear_host_msg(py: &Path) -> String {
@@ -448,10 +422,42 @@ mod tests {
             display: "a.tear.py".into(),
             python: "/v/bin/python3".into(),
         };
+        let missing_err = "describe (id 1): host exited with exit status: 1 before replying\n\
+            host output (last 120 bytes):\n\
+            Traceback (most recent call last):\n  File \"a.tear.py\", line 1\n\
+            ModuleNotFoundError: No module named 'tear_host'\n";
         assert!(h
-            .describe_error("No module named 'tear_host'".into())
+            .describe_error(missing_err.into())
             .message
             .contains("pip install tear-host"));
+        assert!(h.missing_tear_host_reason(missing_err).is_some());
+        let chained_err = "describe (id 1): host exited with exit status: 1 before replying\n\
+            host output (last 200 bytes):\n\
+            Traceback (most recent call last):\n\
+            ModuleNotFoundError: No module named 'tear_host'\n\n\
+            During handling of the above exception, another exception occurred:\n\n\
+            Traceback (most recent call last):\n\
+            RuntimeError: second import broke\n";
+        assert!(h.missing_tear_host_reason(chained_err).is_none());
+        assert!(h
+            .missing_tear_host_reason(
+                "describe (id 1): host exited with exit status: 1 before replying\n\
+                 host output (last 90 bytes):\n\
+                 Traceback (most recent call last):\n\
+                 ModuleNotFoundError: No module named 'tear_host.sub'\n"
+            )
+            .is_none());
+        assert!(h
+            .missing_tear_host_reason(
+                "describe (id 1): host exited with exit status: 0 before replying\n\
+                 host output (last 90 bytes):\n\
+                 Traceback (most recent call last):\n\
+                 ModuleNotFoundError: No module named 'tear_host'\n"
+            )
+            .is_none());
+        assert!(h
+            .missing_tear_host_reason("ModuleNotFoundError: No module named 'tear_host'")
+            .is_none());
         assert!(h
             .describe_error("host exited with exit status: 0 before replying".into())
             .message

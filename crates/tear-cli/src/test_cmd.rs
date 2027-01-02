@@ -828,7 +828,7 @@ fn plans_for(
                 path,
                 explicit: true,
             } => {
-                load_python_plans(path, None, filters, opts, &mut plans)?;
+                load_python_plans(path, None, filters, opts, &mut plans, false)?;
             }
             Target::Python {
                 path,
@@ -875,7 +875,7 @@ fn plans_for(
             } else {
                 &missing
             };
-            let mut py_setup: Option<Result<python_host::PythonSetup, String>> = None;
+            let mut py_setup: Option<Result<PathBuf, String>> = None;
             for path in discovered_py {
                 python_host::validate_utf8_path(path)?;
                 let setup = py_setup.get_or_insert_with(|| {
@@ -884,12 +884,17 @@ fn plans_for(
                     py_setup_elapsed += started.elapsed();
                     result
                 });
-                match setup.as_ref().and_then(|s| s.for_script(path)) {
-                    Ok(py) => load_python_plans(path, Some(py), py_filters, opts, &mut plans)?,
-                    Err(reason) => skipped.push(SkippedTarget {
+                let skip_reason = match setup {
+                    Ok(py) => {
+                        load_python_plans(path, Some(py), py_filters, opts, &mut plans, true)?
+                    }
+                    Err(reason) => Some(reason.clone()),
+                };
+                if let Some(reason) = skip_reason {
+                    skipped.push(SkippedTarget {
                         target: python_host::display_python_path(path),
-                        reason: reason.clone(),
-                    }),
+                        reason,
+                    });
                 }
             }
         }
@@ -913,12 +918,22 @@ fn load_python_plans(
     filters: &[String],
     opts: &Opts,
     plans: &mut Vec<Plan>,
-) -> CliResult<()> {
+    skip_missing_tear_host: bool,
+) -> CliResult<Option<String>> {
     let host = PythonHost::load(path, cached)?;
     let mut single =
         SingleTest::process(host.command.clone()).with_no_namespaces(opts.no_namespaces);
-    let described =
-        test_targets::describe(single.host_mut()).map_err(|e| host.describe_error(e))?;
+    let described = match test_targets::describe(single.host_mut()) {
+        Ok(tests) => tests,
+        Err(err) => {
+            if skip_missing_tear_host {
+                if let Some(reason) = host.missing_tear_host_reason(&err) {
+                    return Ok(Some(reason));
+                }
+            }
+            return Err(host.describe_error(err));
+        }
+    };
     if described.is_empty() {
         return Err(CliError::new(format!(
             "{}: no tests found (call serve_tests(...))",
@@ -936,7 +951,7 @@ fn load_python_plans(
             },
         });
     }
-    Ok(())
+    Ok(None)
 }
 
 fn with_skipped(out: Outcome, skipped: &[SkippedTarget]) -> Outcome {
