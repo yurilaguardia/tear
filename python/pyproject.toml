@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "tear"
 version = "0.4.0"
 description = "Deterministic testing for real apps, distributed systems, and properties"
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
