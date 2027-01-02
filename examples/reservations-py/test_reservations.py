@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import io
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from reservations_host import ReservationsTest
 
 from tear_host import (
     ActRequest,
@@ -38,8 +37,24 @@ from tear_host import (
     serve_tests_streams,
 )
 
-HOST_SCRIPT = Path(__file__).resolve().parent / "reservations_host.py"
+HOST_DIR = Path(__file__).resolve().parent
+HOST_SCRIPT = HOST_DIR / "reservations.tear.py"
 TOKEN_RE = re.compile(r"\btpbt1_[A-Za-z0-9_-]+\b")
+
+
+def _load_reservations_test() -> type[Test[Any, Any]]:
+    dir_str = str(HOST_DIR)
+    if dir_str not in sys.path:
+        sys.path.insert(0, dir_str)
+    spec = importlib.util.spec_from_file_location("reservations_tear", HOST_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cls: type[Test[Any, Any]] = module.ReservationsTest
+    return cls
+
+
+ReservationsTest = _load_reservations_test()
 
 
 def _find_tear_bin() -> Path | None:
@@ -89,10 +104,11 @@ def _run_requests(
 def _run_tear(
     tear_bin: Path,
     extra_args: Sequence[str],
+    *,
+    target: Path = HOST_SCRIPT,
 ) -> subprocess.CompletedProcess[str]:
-    host_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(HOST_SCRIPT))}"
     return subprocess.run(
-        [str(tear_bin), "test", "--host", host_cmd, *extra_args],
+        [str(tear_bin), "test", str(target), *extra_args],
         env=dict(os.environ),
         capture_output=True,
         text=True,
@@ -180,6 +196,22 @@ def test_tear_cli_fixed_passes() -> None:
 
     result = _run_tear(tear_bin, ["--fixed", "--runs", "30"])
     assert result.returncode == 0, f"fixed run failed:\n{result.stdout}\n{result.stderr}"
+
+
+def test_tear_cli_folder_discovers_only_tear_py() -> None:
+    tear_bin = _find_tear_bin()
+    if tear_bin is None:
+        pytest.skip("tear CLI binary not available (set TEAR_BIN to enable)")
+
+    result = _run_tear(
+        tear_bin,
+        ["--fixed", "--runs", "10", "--json"],
+        target=HOST_DIR,
+    )
+    assert result.returncode == 0, f"folder run failed:\n{result.stdout}\n{result.stderr}"
+    report = json.loads(result.stdout)
+    assert report["testId"] == "reservations"
+    assert report["status"] == "pass"
 
 
 def test_tear_cli_planted_bug_shrinks_and_replays_twice_identically() -> None:

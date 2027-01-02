@@ -26,7 +26,7 @@ async reads and writes yield via `await asyncio.sleep(0)` to model storage hops:
   pass `qty <= available`, and both write `available - qty`, losing a deduction
   and overselling stock.
 
-`reservations_host.py` wraps `ReservationService` as a `tear_host` `Test` with
+`reservations.tear.py` wraps `ReservationService` as a `tear_host` `Test` with
 `concurrency=2` and `async_round`, checking at quiet that `stock >= 0`,
 `stock + sum(active.values()) == total_restocked` (`stock-conserved`), and
 active reservations match the oracle (`active-agrees`).
@@ -37,14 +37,14 @@ With `tear` and `tear-host` available (or `PYTHONPATH=hosts/python/src` from a
 repository checkout):
 
 ```sh
-# Clean implementation passes
-tear test --host "python3 examples/reservations-py/reservations_host.py" --fixed --runs 30
+# Clean implementation passes (by folder or by file)
+tear test examples/reservations-py --fixed --runs 30
 
 # Planted bug fails, shrinks to a minimal counterexample, and prints a tpbt1_ replay token
-tear test --host "python3 examples/reservations-py/reservations_host.py" --plant-bug --runs 50
+tear test examples/reservations-py/reservations.tear.py --plant-bug --runs 50
 
 # Replay the printed token twice to confirm 100% deterministic reproduction
-tear test --host "python3 examples/reservations-py/reservations_host.py" --plant-bug --replay tpbt1_... --twice
+tear test examples/reservations-py/reservations.tear.py --test reservations --plant-bug --replay tpbt1_... --twice
 
 # Run the example's pytest suite
 pytest -v examples/reservations-py/test_reservations.py
@@ -55,5 +55,5 @@ pytest -v examples/reservations-py/test_reservations.py
 | File | What it is |
 |---|---|
 | `service.py` | Typed `asyncio` `ReservationService` and `AsyncInventoryStore` |
-| `reservations_host.py` | `tear_host` `Host` and `Test` entrypoint (`serve_tests`) |
+| `reservations.tear.py` | `tear_host` `Host` and `Test` entrypoint (`serve_tests`) |
 | `test_reservations.py` | `pytest` suite (in-process protocol test + `tear` CLI checks) |
