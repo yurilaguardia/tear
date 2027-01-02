@@ -362,6 +362,272 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
             self.assertNotIn("UsageError", out_replay_direct)
             self.assertIn("Ran 1 test", out_replay_direct)
 
+    def test_unittest_subtest_skip_does_not_suppress_later_subtests(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-subskip-") as tmp:
+            tmp_path = Path(tmp)
+            failure_dir = tmp_path / ".tear-failures"
+            (tmp_path / "test_subskip.py").write_text(
+                "import unittest\n"
+                "from tear_pbt import PropertyFailureError, check, gen, given, settings\n"
+                "\n"
+                "class Groups(unittest.TestCase):\n"
+                "    def both_fail(self, x: int) -> None:\n"
+                "        for label in ('optional', 'required'):\n"
+                "            with self.subTest(part=label):\n"
+                "                if label == 'optional':\n"
+                "                    self.skipTest('not installed')\n"
+                "                self.assertEqual(x, -1)\n"
+                "\n"
+                "    @given(gen.int(0, 10))\n"
+                "    @settings(max_runs=1, seed=1)\n"
+                "    def test_decorated_fail(self, x: int) -> None:\n"
+                "        self.both_fail(x)\n"
+                "\n"
+                "    def test_imperative_fail(self) -> None:\n"
+                "        check(gen.int(0, 10), self.both_fail, seed=1, max_runs=1)\n"
+                "\n"
+                "    @given(gen.int(0, 10))\n"
+                "    @settings(max_runs=5, seed=1)\n"
+                "    def test_skip_then_pass(self, x: int) -> None:\n"
+                "        with self.subTest(part='optional'):\n"
+                "            self.skipTest('optional missing')\n"
+                "        with self.subTest(part='required'):\n"
+                "            self.assertGreaterEqual(x, 0)\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=1, seed=49)\n"
+                "    def test_nested_fail(self, x: int) -> None:\n"
+                "        with self.subTest(section='outer'):\n"
+                "            with self.subTest(n=x):\n"
+                "                self.assertNotEqual(x, 42)\n"
+                "\n"
+                "    def test_restore_subtests(self) -> None:\n"
+                "        def prop(x: int) -> None:\n"
+                "            with self.subTest(n=x):\n"
+                "                self.assertNotEqual(x, 42)\n"
+                "        self.assertTrue(self._outcome.result_supports_subtests)\n"
+                "        with self.assertRaises(PropertyFailureError):\n"
+                "            check(gen.int(0, 100), prop, seed=49, max_runs=1, failure_dir='none')\n"
+                "        self.assertTrue(self._outcome.result_supports_subtests)\n"
+                "        ran_after = False\n"
+                "        with self.subTest(outside=True):\n"
+                "            self.skipTest('outside skip')\n"
+                "        ran_after = True\n"
+                "        self.assertTrue(ran_after)\n",
+                encoding="utf-8",
+            )
+
+            # 1. Skipped subtest followed by failing subtest MUST FAIL (decorated & imperative), shrink to 0, and save!
+            for method in ("test_decorated_fail", "test_imperative_fail"):
+                fdir = failure_dir / method
+                res = self._run_unittest(
+                    [f"test_subskip.Groups.{method}"],
+                    cwd=tmp_path,
+                    extra_env={"PBT_FAILURE_DIR": str(fdir)},
+                )
+                combined = res.stdout + res.stderr
+                self.assertNotEqual(res.returncode, 0, combined)
+                self.assertIn("FAILED (failures=1)", combined)
+                self.assertIn("PropertyFailureError", combined)
+                self.assertIn("    0", combined)
+                self.assertEqual(len(list(fdir.glob("*.jsonl"))), 1, combined)
+
+            # 2. Skipped subtest followed by passing subtest MUST PASS with 0 saved rows!
+            fdir_pass = failure_dir / "pass"
+            res_pass = self._run_unittest(
+                ["test_subskip.Groups.test_skip_then_pass"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_pass)},
+            )
+            self.assertEqual(res_pass.returncode, 0, res_pass.stdout + res_pass.stderr)
+            self.assertIn("OK", res_pass.stderr)
+            self.assertFalse(fdir_pass.exists() and list(fdir_pass.glob("*.jsonl")))
+
+            # 3. Nested subtest failing MUST FAIL & shrink to 42 and save!
+            fdir_nested = failure_dir / "nested"
+            res_nested = self._run_unittest(
+                ["test_subskip.Groups.test_nested_fail"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_nested)},
+            )
+            combined_nested = res_nested.stdout + res_nested.stderr
+            self.assertNotEqual(res_nested.returncode, 0, combined_nested)
+            self.assertIn("FAILED (failures=1)", combined_nested)
+            self.assertIn("    42", combined_nested)
+            self.assertEqual(len(list(fdir_nested.glob("*.jsonl"))), 1)
+
+            # 4. Restores subTest support after imperative check!
+            res_restore = self._run_unittest(
+                ["test_subskip.Groups.test_restore_subtests"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": "none"},
+            )
+            self.assertEqual(res_restore.returncode, 0, res_restore.stdout + res_restore.stderr)
+
+            # 5. Simulated pytest-9-style result object (has addSubTest and addSkip raising SkipTest):
+            #    subTest skip isolation must still catch the second subtest's failure.
+            class _Pytest9LikeResult(unittest.TestResult):
+                def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+                    raise unittest.SkipTest(reason)
+
+            class _Case(unittest.TestCase):
+                @given(gen.int(0, 10))
+                @settings(max_runs=1, seed=1, failure_dir="none")
+                def test_case(self, x: int) -> None:
+                    with self.subTest(part="opt"):
+                        self.skipTest("opt")
+                    with self.subTest(part="req"):
+                        self.assertEqual(x, -1)
+
+            res_p9 = _Pytest9LikeResult()
+            _Case("test_case").run(res_p9)
+            self.assertEqual(len(res_p9.failures), 1, res_p9.errors)
+            self.assertEqual(len(res_p9.skipped), 0)
+            self.assertIn("PropertyFailureError", res_p9.failures[0][1])
+
+    def test_unittest_replay_command_variations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-cmds-") as tmp:
+            tmp_path = Path(tmp)
+            uni = (
+                "import os, unittest\n"
+                "from tear_pbt import given, gen\n"
+                "class TestOrder(unittest.TestCase):\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_price(self, x: int) -> None:\n"
+                "        if not os.getenv('PRICE_CORRECT'):\n"
+                "            self.assertNotEqual(x, 42)\n"
+            )
+            base_env = {"PBT_FAILURE_DIR": "none", "PBT_SEED": "49", "PBT_MAX_RUNS": "1"}
+
+            def _extract_replay(output: str) -> tuple[str, list[str]]:
+                m = re.search(r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(.+)", output)
+                self.assertIsNotNone(m, f"missing Replay natively line in:\n{output}")
+                assert m is not None
+                cmd = shlex.split(m.group(2).strip())
+                self.assertEqual(cmd[0], "python3", cmd)
+                return m.group(1), cmd[1:]
+
+            def _run_py(py_args: list[str], extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                env = {**os.environ, "PYTHONPATH": str(_PBT_SRC)}
+                for k in ("PBT_REPLAY", "PBT_SEED", "PBT_FAILURE_DIR", "PBT_MAX_RUNS", "PYTEST_CURRENT_TEST", "PRICE_CORRECT"):
+                    env.pop(k, None)
+                env.update(extra_env)
+                return subprocess.run(
+                    [sys.executable, *py_args],
+                    cwd=str(tmp_path),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. Overlapping method names (`test_price` vs `test_price_extra`) under discover -s .
+            (tmp_path / "test_sums.py").write_text(
+                uni
+                + "    @given(gen.int(0, 100))\n"
+                + "    def test_price_extra(self, x: int) -> None:\n"
+                + "        pass\n",
+                encoding="utf-8",
+            )
+            r_ov = self._run_unittest(["discover", "-s", ".", "-p", "test_sums.py"], cwd=tmp_path, extra_env=base_env)
+            tok_ov, args_ov = _extract_replay(r_ov.stdout + r_ov.stderr)
+            self.assertEqual(args_ov, ["-m", "unittest", "test_sums.TestOrder.test_price"])
+            rep_ov = _run_py(args_ov, {**base_env, "PBT_REPLAY": tok_ov})
+            self.assertNotEqual(rep_ov.returncode, 0, rep_ov.stdout + rep_ov.stderr)
+            self.assertIn("Ran 1 test", rep_ov.stderr)
+            self.assertNotIn("UsageError", rep_ov.stdout + rep_ov.stderr)
+            rep_ov_fixed = _run_py(args_ov, {**base_env, "PBT_REPLAY": tok_ov, "PRICE_CORRECT": "1"})
+            self.assertEqual(rep_ov_fixed.returncode, 0, rep_ov_fixed.stdout + rep_ov_fixed.stderr)
+            self.assertIn("Ran 1 test", rep_ov_fixed.stderr)
+
+            # 2. Importable package: default discover, explicit -s/-t, AND positional discover
+            pkg = tmp_path / "tests"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "test_orders.py").write_text(uni, encoding="utf-8")
+            for mode in (
+                ["discover", "-p", "test_orders.py"],
+                ["discover", "-s", "tests", "-t", ".", "-p", "test_orders.py"],
+                ["discover", "tests", "test_orders.py", "."],
+            ):
+                r_pkg = self._run_unittest(mode, cwd=tmp_path, extra_env=base_env)
+                tok_pkg, args_pkg = _extract_replay(r_pkg.stdout + r_pkg.stderr)
+                self.assertEqual(
+                    args_pkg, ["-m", "unittest", "tests.test_orders.TestOrder.test_price"], mode
+                )
+                rep_pkg = _run_py(args_pkg, {**base_env, "PBT_REPLAY": tok_pkg})
+                out_pkg = rep_pkg.stdout + rep_pkg.stderr
+                self.assertNotEqual(rep_pkg.returncode, 0, out_pkg)
+                self.assertIn("Ran 1 test", out_pkg)
+                self.assertNotIn("UsageError", out_pkg)
+
+            # 3. Module-as-main (`python3 -m tests.test_orders`) with relative import
+            (pkg / "helper.py").write_text("PRICE = 42\n", encoding="utf-8")
+            (pkg / "test_orders.py").write_text(
+                "from .helper import PRICE\n"
+                + uni.replace("42", "PRICE")
+                + "\nif __name__ == '__main__':\n    unittest.main()\n",
+                encoding="utf-8",
+            )
+            r_mod = _run_py(["-m", "tests.test_orders"], base_env)
+            tok_mod, args_mod = _extract_replay(r_mod.stdout + r_mod.stderr)
+            self.assertEqual(args_mod, ["-m", "tests.test_orders", "TestOrder.test_price"])
+            rep_mod = _run_py(args_mod, {**base_env, "PBT_REPLAY": tok_mod})
+            out_mod = rep_mod.stdout + rep_mod.stderr
+            self.assertNotEqual(rep_mod.returncode, 0, out_mod)
+            self.assertIn("Ran 1 test", out_mod)
+            self.assertNotIn("ImportError", out_mod)
+            self.assertNotIn("UsageError", out_mod)
+
+            # 4. Non-package discover with sibling import AND overlapping method names
+            nonpkg = tmp_path / "nonpkg"
+            nonpkg.mkdir()
+            (nonpkg / "rates.py").write_text("RATE = 42\n", encoding="utf-8")
+            (nonpkg / "test_rates.py").write_text(
+                "import os, unittest\n"
+                "import rates\n"
+                "from tear_pbt import given, gen\n"
+                "class TestRate(unittest.TestCase):\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_price(self, x: int) -> None:\n"
+                "        if not os.getenv('PRICE_CORRECT'):\n"
+                "            self.assertNotEqual(x, rates.RATE)\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_price_extra(self, x: int) -> None:\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            for mode in (
+                ["discover", "-s", "nonpkg", "-p", "test_rates.py"],
+                ["discover", "nonpkg", "test_rates.py"],
+            ):
+                r_np = self._run_unittest(mode, cwd=tmp_path, extra_env=base_env)
+                tok_np, args_np = _extract_replay(r_np.stdout + r_np.stderr)
+                rep_np = _run_py(args_np, {**base_env, "PBT_REPLAY": tok_np})
+                out_np = rep_np.stdout + rep_np.stderr
+                self.assertNotEqual(rep_np.returncode, 0, out_np)
+                self.assertIn("Ran 1 test", out_np)
+                self.assertNotIn("UsageError", out_np)
+                rep_np_fixed = _run_py(args_np, {**base_env, "PBT_REPLAY": tok_np, "PRICE_CORRECT": "1"})
+                self.assertEqual(rep_np_fixed.returncode, 0, rep_np_fixed.stdout + rep_np_fixed.stderr)
+                self.assertIn("Ran 1 test", rep_np_fixed.stderr)
+
+            # 5. @settings(env=...) on unittest.TestCase still preserves unittest identity and replay command!
+            (tmp_path / "test_ut_env.py").write_text(
+                "import unittest\n"
+                "from tear_pbt import gen, given, settings\n"
+                "class TestUtEnv(unittest.TestCase):\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(env={'PBT_SEED': '49', 'PBT_MAX_RUNS': '1', 'PBT_FAILURE_DIR': 'none'})\n"
+                "    def test_env_id(self, x: int) -> None:\n"
+                "        self.assertNotEqual(x, 42)\n",
+                encoding="utf-8",
+            )
+            r_ut_env = self._run_unittest(["test_ut_env"], cwd=tmp_path, extra_env={})
+            out_ut_env = r_ut_env.stdout + r_ut_env.stderr
+            self.assertNotEqual(r_ut_env.returncode, 0, out_ut_env)
+            tok_ue, args_ue = _extract_replay(out_ut_env)
+            self.assertEqual(args_ue, ["-m", "unittest", "test_ut_env.TestUtEnv.test_env_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

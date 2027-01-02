@@ -329,12 +329,16 @@ def _quote_cmd_arg(value: str) -> str:
 
 
 def _replay_command_path(file_path: str) -> str:
-    try:
-        rel = os.path.relpath(file_path, os.getcwd()).replace("\\", "/")
-    except ValueError:
-        rel = ""
-    if rel and not rel.startswith("..") and not os.path.isabs(rel):
-        return rel
+    for target, base in (
+        (file_path, os.getcwd()),
+        (os.path.realpath(file_path), os.path.realpath(os.getcwd())),
+    ):
+        try:
+            rel = os.path.relpath(target, base).replace("\\", "/")
+        except ValueError:
+            rel = ""
+        if rel and not rel.startswith("..") and not os.path.isabs(rel):
+            return rel
     return file_path.replace("\\", "/")
 
 
@@ -357,7 +361,7 @@ def _parse_unittest_discover_argv() -> tuple[bool, str | None, str | None]:
     # Locate the first positional argument to unittest CLI.
     idx = 1
     while idx < len(argv) and argv[idx].startswith("-"):
-        if argv[idx] in ("-k",):
+        if argv[idx] == "-k":
             idx += 2
         else:
             idx += 1
@@ -366,10 +370,19 @@ def _parse_unittest_discover_argv() -> tuple[bool, str | None, str | None]:
 
     start_dir: str | None = None
     top_level: str | None = None
+    positionals: list[str] = []
     i = idx + 1
+    after_double_dash = False
     while i < len(argv):
         arg = argv[i]
-        if arg in ("-s", "--start-directory") and i + 1 < len(argv):
+        if after_double_dash:
+            positionals.append(arg)
+            i += 1
+            continue
+        if arg == "--":
+            after_double_dash = True
+            i += 1
+        elif arg in ("-s", "--start-directory") and i + 1 < len(argv):
             start_dir = argv[i + 1]
             i += 2
         elif arg.startswith("--start-directory="):
@@ -387,9 +400,34 @@ def _parse_unittest_discover_argv() -> tuple[bool, str | None, str | None]:
         elif arg.startswith("-t") and len(arg) > 2:
             top_level = arg[2:]
             i += 1
-        else:
+        elif arg in ("-p", "--pattern", "-k") and i + 1 < len(argv):
+            i += 2
+        elif arg.startswith("-"):
             i += 1
+        else:
+            positionals.append(arg)
+            i += 1
+    if start_dir is None and len(positionals) >= 1:
+        start_dir = positionals[0]
+    if top_level is None and len(positionals) >= 3:
+        top_level = positionals[2]
     return True, start_dir, top_level
+
+
+def _module_importable_from_cwd(mod_name: str, src_file: str) -> bool:
+    parts = mod_name.split(".")
+    if not parts or not all(p.isidentifier() for p in parts):
+        return False
+    cwd = Path.cwd().resolve()
+    target = Path(src_file).resolve()
+    for depth in range(1, len(parts)):
+        if not cwd.joinpath(*parts[:depth]).is_dir():
+            return False
+    mod_file = cwd.joinpath(*parts[:-1], f"{parts[-1]}.py")
+    if mod_file.is_file() and mod_file.resolve() == target:
+        return True
+    pkg_init = cwd.joinpath(*parts, "__init__.py")
+    return pkg_init.is_file() and pkg_init.resolve() == target
 
 
 def _unittest_command(tc: unittest.TestCase, test_file: str | None) -> str:
@@ -399,31 +437,27 @@ def _unittest_command(tc: unittest.TestCase, test_file: str | None) -> str:
     k_expr = f"{cls_name}.{method_name}"
 
     if mod_name == "__main__":
+        spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+        spec_name = getattr(spec, "name", None)
+        if spec_name:
+            return f"python3 -m {_quote_cmd_arg(spec_name)} {_quote_cmd_arg(k_expr)}"
         script = test_file or (sys.argv[0] if sys.argv else "")
         if script:
             return f"python3 {_quote_cmd_arg(_replay_command_path(script))} {_quote_cmd_arg(k_expr)}"
         return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
 
+    if test_file is not None and _module_importable_from_cwd(mod_name, test_file):
+        return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
+
     is_discover, argv_start, argv_top = _parse_unittest_discover_argv()
+    if test_file is None and not is_discover:
+        return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
 
-    rel = ""
-    if test_file is not None:
-        try:
-            rel = os.path.relpath(test_file, os.getcwd()).replace("\\", "/")
-        except ValueError:
-            rel = ""
-
-    dotted_from_cwd: str | None = None
-    if rel and not rel.startswith("..") and not os.path.isabs(rel):
-        stem = rel[:-3] if rel.endswith(".py") else rel
-        parts = stem.split("/")
-        if all(p.isidentifier() for p in parts):
-            dotted_from_cwd = ".".join(parts)
-
-    if is_discover or (test_file is not None and dotted_from_cwd != mod_name):
-        if argv_start is not None:
-            start_dir = argv_start
-        elif rel and not rel.startswith("..") and not os.path.isabs(rel):
+    if argv_start is not None:
+        start_dir = argv_start
+    else:
+        rel = _replay_command_path(test_file) if test_file is not None else ""
+        if rel and not os.path.isabs(rel):
             stem = rel[:-3] if rel.endswith(".py") else rel
             path_parts = stem.split("/")
             mod_parts = mod_name.split(".")
@@ -436,18 +470,17 @@ def _unittest_command(tc: unittest.TestCase, test_file: str | None) -> str:
         else:
             start_dir = "."
 
-        filename = os.path.basename(test_file) if test_file is not None else "test*.py"
-        parts_cmd = [
-            "python3 -m unittest discover",
-            f"-s {_quote_cmd_arg(start_dir)}",
-        ]
-        if argv_top is not None:
-            parts_cmd.append(f"-t {_quote_cmd_arg(argv_top)}")
-        parts_cmd.append(f"-p {_quote_cmd_arg(filename)}")
-        parts_cmd.append(f"-k {_quote_cmd_arg(k_expr)}")
-        return " ".join(parts_cmd)
-
-    return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
+    filename = os.path.basename(test_file) if test_file is not None else "test*.py"
+    parts_cmd = [
+        "python3 -m unittest discover",
+        f"-s {_quote_cmd_arg(start_dir)}",
+    ]
+    if argv_top is not None:
+        parts_cmd.append(f"-t {_quote_cmd_arg(argv_top)}")
+    parts_cmd.append(f"-p {_quote_cmd_arg(filename)}")
+    # Leading '*' disables unittest's trailing '*' wildcard so sibling prefixes (e.g. test_price_extra) are not matched.
+    parts_cmd.append(f"-k {_quote_cmd_arg(f'*{tc.id()}')}")
+    return " ".join(parts_cmd)
 
 
 def _find_unittest_case(
@@ -525,38 +558,24 @@ def _pytest_runner_prefix() -> str:
         or argv0 == "pytest/__main__.py"
     ):
         return "python3 -m pytest"
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        cwd_raw = os.getcwd()
+        cwd_real = os.path.realpath(cwd_raw)
+        for entry in sys.path:
+            if not isinstance(entry, str):
+                continue
+            if entry in ("", ".") or entry == cwd_raw or os.path.realpath(entry) == cwd_real:
+                return "python3 -m pytest"
     return "pytest"
 
 
-def _pytest_command_file(fn: Callable[..., Any], file_part: str) -> str:
+def _pytest_command_file(file_part: str) -> str:
     norm_part = file_part.replace("\\", "/")
-
-    def _matches_part(candidate: str | None) -> bool:
-        if not candidate or candidate.startswith("<"):
-            return False
-        norm_cand = candidate.replace("\\", "/")
-        return norm_cand == norm_part or norm_cand.endswith("/" + norm_part)
-
-    matched: str | None = None
-    src = _source_file_of(fn)
-    if _matches_part(src):
-        matched = src
-    else:
-        frame = inspect.currentframe()
-        try:
-            depth = 0
-            while frame is not None and depth < 32:
-                cand = frame.f_code.co_filename
-                if _matches_part(cand):
-                    matched = cand
-                    break
-                frame = frame.f_back
-                depth += 1
-        finally:
-            del frame
-
-    if matched is not None:
-        return _replay_command_path(matched)
+    cwd = Path.cwd().resolve()
+    for base in (cwd, *cwd.parents):
+        candidate = base / norm_part
+        if candidate.is_file():
+            return _replay_command_path(str(candidate))
     return norm_part
 
 
@@ -564,15 +583,24 @@ def _detect_runner_defaults(
     fn: Callable[..., Any],
     self_arg: Any = None,
     *,
-    use_ambient_env: bool = True,
+    env: Mapping[str, str | None] | None = None,
+    from_decorator: bool = False,
 ) -> PropertyOptions:
-    pytest_current = os.environ.get("PYTEST_CURRENT_TEST") if use_ambient_env else None
+    if env is None:
+        pytest_current = os.environ.get("PYTEST_CURRENT_TEST")
+    elif "PYTEST_CURRENT_TEST" in env:
+        pytest_current = env.get("PYTEST_CURRENT_TEST")
+    elif from_decorator:
+        pytest_current = os.environ.get("PYTEST_CURRENT_TEST")
+    else:
+        pytest_current = None
+
     if pytest_current:
         nodeid = _strip_pytest_phase(pytest_current)
         prefix = _pytest_runner_prefix()
         if "::" in nodeid:
             file_part, rest = nodeid.split("::", 1)
-            cmd_file = _pytest_command_file(fn, file_part)
+            cmd_file = _pytest_command_file(file_part)
             cmd_nodeid = f"{cmd_file}::{rest}"
             return PropertyOptions(
                 name=rest,
@@ -588,7 +616,13 @@ def _detect_runner_defaults(
             test_command=f"{prefix} {_quote_cmd_arg(nodeid)}",
         )
 
-    tc = _find_unittest_case(self_arg, fn) if use_ambient_env else None
+    detect_tc = (
+        isinstance(self_arg, unittest.TestCase)
+        or isinstance(getattr(fn, "__self__", None), unittest.TestCase)
+        or env is None
+        or from_decorator
+    )
+    tc = _find_unittest_case(self_arg, fn) if detect_tc else None
     if tc is not None:
         tc_id = tc.id()
         src_file = _source_file_of(type(tc)) or _source_file_of(fn)
@@ -636,6 +670,30 @@ def _copy_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
         return copy.deepcopy(args)
     except Exception:
         return args
+
+
+class _TrialSubtestResult:
+    """Intercept unittest subTest outcomes during a single PBT trial.
+
+    Keeps `unittest.TestCase.subTest` natively active so `self.skipTest(...)` inside one
+    subtest skips only that subtest while capturing any subtest failure exception for tear_pbt
+    shrinking and reporting without polluting the outer runner's failure/skip counts.
+    """
+
+    def __init__(self, real_result: Any) -> None:
+        self._real = real_result
+        self.failfast = False
+        self.first_exc: BaseException | None = None
+
+    def addSubTest(self, test: Any, subtest: Any, err: Any) -> None:
+        if err is not None and self.first_exc is None:
+            self.first_exc = err[1]
+
+    def addSkip(self, test: Any, reason: str) -> None:
+        pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
 
 
 class _PropertyDriver:
@@ -764,10 +822,24 @@ class _PropertyDriver:
             if self._unittest_case is not None
             else None
         )
-        prev_subtests = None
-        if outcome_obj is not None and hasattr(outcome_obj, "result_supports_subtests"):
-            prev_subtests = outcome_obj.result_supports_subtests
-            outcome_obj.result_supports_subtests = False
+        subtest_proxy: _TrialSubtestResult | None = None
+        prev_result: Any = None
+        prev_success: Any = None
+        prev_expecting: Any = None
+        has_expecting = False
+        if (
+            outcome_obj is not None
+            and getattr(outcome_obj, "result_supports_subtests", False)
+            and getattr(outcome_obj, "result", None) is not None
+        ):
+            prev_result = outcome_obj.result
+            prev_success = outcome_obj.success
+            has_expecting = hasattr(outcome_obj, "expecting_failure")
+            if has_expecting:
+                prev_expecting = outcome_obj.expecting_failure
+                outcome_obj.expecting_failure = False
+            subtest_proxy = _TrialSubtestResult(prev_result)
+            outcome_obj.result = subtest_proxy
 
         fail_types: tuple[type[BaseException], ...] = (
             (Exception, pytest_failed) if pytest_failed is not None else (Exception,)
@@ -775,6 +847,8 @@ class _PropertyDriver:
         try:
             result = self._spec.fn(*call_args)
             _reject_unrunnable_return(result)
+            if subtest_proxy is not None and subtest_proxy.first_exc is not None:
+                raise subtest_proxy.first_exc
         except FilterRejected:
             outcome: Any = OutcomeRejected()
         except UsageError as exc:
@@ -798,8 +872,11 @@ class _PropertyDriver:
         else:
             outcome = OutcomePassed()
         finally:
-            if outcome_obj is not None and prev_subtests is not None:
-                outcome_obj.result_supports_subtests = prev_subtests
+            if subtest_proxy is not None and outcome_obj is not None:
+                outcome_obj.result = prev_result
+                outcome_obj.success = prev_success
+                if has_expecting:
+                    outcome_obj.expecting_failure = prev_expecting
             _AMBIENT_CONTEXT.reset(token)
 
         self._report_trial(run, src, cx, outcome, started_ms)
@@ -1072,7 +1149,8 @@ class Property:
             if _runner_defaults is not None
             else _detect_runner_defaults(
                 self._fn,
-                use_ambient_env=user_opts.env is None,
+                env=user_opts.env,
+                from_decorator=False,
             )
         )
         # If the user explicitly supplied name without test_id, don't let a runner default test_id win.
@@ -1236,7 +1314,8 @@ def _make_decorated_test(
         runner_defaults = _detect_runner_defaults(
             fn,
             self_arg=self_arg,
-            use_ambient_env=merged_opts.env is None,
+            env=merged_opts.env,
+            from_decorator=True,
         )
 
         n_pos = len(pos_gens)

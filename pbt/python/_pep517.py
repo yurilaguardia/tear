@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 _WHEEL_ERROR = (
-    "tear-pbt cannot build a wheel directly from source because it bundles a "
+    "tear-pbt cannot build a wheel or source distribution directly from source because it bundles a "
     "platform-specific native library (libtear_pbt_ffi).\n"
     "Build platform wheels with:\n"
     "  - macOS arm64:  python3 python/scripts/build_macos_arm64.py\n"
@@ -33,9 +33,7 @@ def build_sdist(
     sdist_directory: str,
     config_settings: dict[str, Any] | None = None,
 ) -> str:
-    from setuptools import build_meta as _orig
-
-    return _orig.build_sdist(sdist_directory, config_settings=config_settings)
+    raise RuntimeError(_WHEEL_ERROR)
 
 
 def build_editable(
@@ -61,9 +59,7 @@ def get_requires_for_build_wheel(
 def get_requires_for_build_sdist(
     config_settings: dict[str, Any] | None = None,
 ) -> list[str]:
-    from setuptools import build_meta as _orig
-
-    return list(_orig.get_requires_for_build_sdist(config_settings=config_settings))
+    return []
 
 
 def get_requires_for_build_editable(

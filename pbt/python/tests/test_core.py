@@ -504,6 +504,50 @@ def test_relative_dot_slash_core_lib_override_loads(
     assert loaded_direct.raw.tear_pbt_abi_version() == ABI_VERSION
 
 
+def test_core_lib_override_resolves_symlink_before_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from tear_pbt._core.lib import _find_library
+
+    core_path = get_core().path
+    assert core_path is not None
+    # Put an invalid file at cwd root and the real library inside current/.
+    (tmp_path / core_path.name).write_bytes(b"not a valid native library")
+    current_dir = tmp_path / "current"
+    (current_dir / "bin").mkdir(parents=True)
+    real_lib = current_dir / core_path.name
+    shutil.copy2(core_path, real_lib)
+    (tmp_path / "alias").symlink_to(Path("current") / "bin")
+
+    monkeypatch.chdir(tmp_path)
+    rel_via_link = f"./alias/../{core_path.name}"
+    monkeypatch.setenv("TEAR_PBT_CORE_LIB", rel_via_link)
+
+    found = _find_library()
+    assert found == real_lib.resolve()
+
+    loaded = load_core()
+    assert loaded.path == real_lib.resolve()
+    assert loaded.raw.tear_pbt_abi_version() == ABI_VERSION
+
+    loaded_direct = load_core(rel_via_link)
+    assert loaded_direct.path == real_lib.resolve()
+    assert loaded_direct.raw.tear_pbt_abi_version() == ABI_VERSION
+
+    # Nonexistent intermediate dir or dangling symlink + '..' must NOT collapse onto cwd's file.
+    monkeypatch.setenv("TEAR_PBT_CORE_LIB", f"./missing_dir/../{core_path.name}")
+    with pytest.raises(CoreError, match="missing file"):
+        _find_library()
+    with pytest.raises(CoreError, match="failed to load"):
+        load_core(f"./missing_dir/../{core_path.name}")
+
+    (tmp_path / "dangling").symlink_to(Path("no_such_target"))
+    monkeypatch.setenv("TEAR_PBT_CORE_LIB", f"./dangling/../{core_path.name}")
+    with pytest.raises(CoreError, match="missing file"):
+        _find_library()
+
+
 def test_pep517_backend_refuses_source_wheel_build(tmp_path: Path) -> None:
     import importlib.util
     import tomllib
@@ -528,18 +572,77 @@ def test_pep517_backend_refuses_source_wheel_build(tmp_path: Path) -> None:
     assert "build_linux_x86_64.py" in msg
 
 
-def test_gitignore_ignores_linux_and_windows_native_libs() -> None:
+def test_pep517_backend_refuses_source_sdist_and_keeps_editable(tmp_path: Path) -> None:
+    import importlib.util
+
+    pbt_dir = Path(__file__).resolve().parents[1]
+    backend_file = pbt_dir / "_pep517.py"
+    spec = importlib.util.spec_from_file_location("_tear_pbt_pep517_sdist", backend_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.get_requires_for_build_sdist() == []
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.build_sdist(str(tmp_path))
+    msg = str(exc_info.value)
+    assert "build_macos_arm64.py" in msg
+    assert "build_linux_x86_64.py" in msg
+
+    with pytest.raises(RuntimeError):
+        mod.prepare_metadata_for_build_wheel(str(tmp_path))
+
+    # Editable hooks remain delegated to setuptools.
+    assert callable(mod.build_editable)
+    assert callable(mod.prepare_metadata_for_build_editable)
+    assert callable(mod.get_requires_for_build_editable)
+
+
+def test_gitignore_ignores_linux_and_windows_native_libs(tmp_path: Path) -> None:
+    from fnmatch import fnmatchcase
+    import shutil
     import subprocess
 
-    repo_root = Path(__file__).resolve().parents[3]
+    pbt_dir = Path(__file__).resolve().parents[1]
+    gitignore = pbt_dir / ".gitignore"
+    assert gitignore.is_file()
+    rules = [
+        line.strip()
+        for line in gitignore.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
     for rel in (
-        "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.so",
-        "pbt/python/src/tear_pbt/_core/tear_pbt_ffi.dll",
+        "src/tear_pbt/_core/libtear_pbt_ffi.so",
+        "src/tear_pbt/_core/tear_pbt_ffi.dll",
     ):
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "check-ignore", rel],
+        assert any(
+            not rule.startswith("!") and fnmatchcase(rel, rule) for rule in rules
+        ), f"expected {rel} to match a rule in {gitignore}"
+    assert not any(
+        not rule.startswith("!") and fnmatchcase("src/tear_pbt/_core/libtear_pbt_ffi.dylib", rule)
+        for rule in rules
+    )
+
+    if shutil.which("git") is not None:
+        repo = tmp_path / "repo"
+        (repo / "pbt" / "python").mkdir(parents=True)
+        shutil.copy2(gitignore, repo / "pbt" / "python" / ".gitignore")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        for rel in (
+            "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.so",
+            "pbt/python/src/tear_pbt/_core/tear_pbt_ffi.dll",
+        ):
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "check-ignore", rel],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"expected {rel} to be gitignored: {proc.stderr}"
+        dylib_proc = subprocess.run(
+            ["git", "-C", str(repo), "check-ignore", "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.dylib"],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"expected {rel} to be gitignored: {proc.stderr}"
+        assert dylib_proc.returncode == 1, "macOS .dylib must not be gitignored"
