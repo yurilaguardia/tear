@@ -606,7 +606,10 @@ class TestFailureDb:
         def _release_soon() -> None:
             time.sleep(0.12)
             live_marker.unlink(missing_ok=True)
-            live_lock.rmdir()
+            try:
+                live_lock.rmdir()
+            except OSError:
+                pass
 
         releaser = threading.Thread(target=_release_soon)
         releaser.start()

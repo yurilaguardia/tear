@@ -628,6 +628,183 @@ class TestUnittestSubprocessReplay(unittest.TestCase):
             tok_ue, args_ue = _extract_replay(out_ut_env)
             self.assertEqual(args_ue, ["-m", "unittest", "test_ut_env.TestUtEnv.test_env_id"])
 
+    def test_unittest_subtest_skip_and_failure_precedence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tear-pbt-ut-subprec-") as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "test_subprec.py").write_text(
+                "import os\n"
+                "import unittest\n"
+                "from tear_pbt import gen, given, settings\n"
+                "\n"
+                "class TestSubPrec(unittest.TestCase):\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=1, seed=49)\n"
+                "    def test_fail_then_outer_skip(self, x: int) -> None:\n"
+                "        with self.subTest(kind='required'):\n"
+                "            self.assertLess(x, 0)\n"
+                "        self.skipTest('optional backend missing')\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_only_subtest_skips(self, x: int) -> None:\n"
+                "        with self.subTest(kind='integration'):\n"
+                "            if os.getenv('OFF'):\n"
+                "                self.skipTest('temporarily unavailable')\n"
+                "            self.assertNotEqual(x, 42)\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_all_subtests_skip(self, x: int) -> None:\n"
+                "        for name in ('a', 'b'):\n"
+                "            with self.subTest(name=name):\n"
+                "                if os.getenv('OFF'):\n"
+                "                    self.skipTest(f'{name} unavailable')\n"
+                "                self.assertNotEqual(x, 42)\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    def test_nested_only_skip(self, x: int) -> None:\n"
+                "        with self.subTest(outer=True):\n"
+                "            with self.subTest(inner=True):\n"
+                "                if os.getenv('OFF'):\n"
+                "                    self.skipTest('inner unavailable')\n"
+                "                self.assertNotEqual(x, 42)\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=5, seed=1)\n"
+                "    def test_skip_then_pass(self, x: int) -> None:\n"
+                "        with self.subTest(kind='opt'):\n"
+                "            self.skipTest('optional missing')\n"
+                "        with self.subTest(kind='req'):\n"
+                "            self.assertGreaterEqual(x, 0)\n"
+                "\n"
+                "    @unittest.expectedFailure\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=1, seed=49)\n"
+                "    def test_expected_failure_after_skip(self, x: int) -> None:\n"
+                "        with self.subTest(i=1):\n"
+                "            self.skipTest('optional')\n"
+                "        with self.subTest(i=2):\n"
+                "            self.assertLess(x, 0)\n"
+                "\n"
+                "    @given(gen.int(0, 100))\n"
+                "    @settings(max_runs=1, seed=49)\n"
+                "    def test_shrink_skip_in_only_subtest(self, x: int) -> None:\n"
+                "        with self.subTest(x=x):\n"
+                "            if x == 0:\n"
+                "                self.skipTest('skip zero during shrink')\n"
+                "            self.assertEqual(x, 0)\n",
+                encoding="utf-8",
+            )
+
+            # 1. Failing subTest followed by outer skipTest MUST FAIL, shrink to 0, and save!
+            fdir_late = tmp_path / "db_late"
+            r_late = self._run_unittest(
+                ["test_subprec.TestSubPrec.test_fail_then_outer_skip"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_late)},
+            )
+            out_late = r_late.stdout + r_late.stderr
+            self.assertNotEqual(r_late.returncode, 0, out_late)
+            self.assertIn("FAILED (failures=1)", out_late)
+            self.assertIn("PropertyFailureError", out_late)
+            self.assertIn("    0", out_late)
+            self.assertEqual(len(list(fdir_late.glob("*.jsonl"))), 1, out_late)
+
+            # 2. Fully skipped subTest runs (single, multi, nested) MUST report skipped and NOT delete saved rows!
+            for method in ("test_only_subtest_skips", "test_all_subtests_skip", "test_nested_only_skip"):
+                fdir = tmp_path / f"db_{method}"
+                r_on = self._run_unittest(
+                    [f"test_subprec.TestSubPrec.{method}"],
+                    cwd=tmp_path,
+                    extra_env={"PBT_FAILURE_DIR": str(fdir), "PBT_SEED": "49", "PBT_MAX_RUNS": "1"},
+                )
+                self.assertNotEqual(r_on.returncode, 0, r_on.stdout + r_on.stderr)
+                self.assertEqual(len(list(fdir.glob("*.jsonl"))), 1, method)
+
+                r_off = self._run_unittest(
+                    [f"test_subprec.TestSubPrec.{method}"],
+                    cwd=tmp_path,
+                    extra_env={"PBT_FAILURE_DIR": str(fdir), "PBT_SEED": "1", "PBT_MAX_RUNS": "1", "OFF": "1"},
+                )
+                out_off = r_off.stdout + r_off.stderr
+                self.assertEqual(r_off.returncode, 0, out_off)
+                self.assertIn("OK (skipped=1)", out_off, f"{method}:\n{out_off}")
+                self.assertEqual(len(list(fdir.glob("*.jsonl"))), 1, f"{method} deleted saved row!")
+
+                r_re = self._run_unittest(
+                    [f"test_subprec.TestSubPrec.{method}"],
+                    cwd=tmp_path,
+                    extra_env={"PBT_FAILURE_DIR": str(fdir), "PBT_SEED": "1", "PBT_MAX_RUNS": "1"},
+                )
+                out_re = r_re.stdout + r_re.stderr
+                self.assertNotEqual(r_re.returncode, 0, f"{method} lost regression:\n{out_re}")
+                self.assertIn("    42", out_re)
+
+            # 3. Skipped subTest + passing subTest PASSES with 0 saved rows.
+            fdir_ok = tmp_path / "db_ok"
+            r_ok = self._run_unittest(
+                ["test_subprec.TestSubPrec.test_skip_then_pass"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_ok)},
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("OK", r_ok.stderr)
+            self.assertNotIn("skipped=", r_ok.stderr)
+            self.assertFalse(fdir_ok.exists() and list(fdir_ok.glob("*.jsonl")))
+
+            # 4. @unittest.expectedFailure with skipped + failing subTest is recognized!
+            r_ef = self._run_unittest(
+                ["test_subprec.TestSubPrec.test_expected_failure_after_skip"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": "none"},
+            )
+            out_ef = r_ef.stdout + r_ef.stderr
+            self.assertEqual(r_ef.returncode, 0, out_ef)
+            self.assertIn("expected failures=1", out_ef)
+
+            # 5. Post-failure shrink skip inside the only subTest preserves failure and shrinks to 1!
+            fdir_sh = tmp_path / "db_shrink"
+            r_sh = self._run_unittest(
+                ["test_subprec.TestSubPrec.test_shrink_skip_in_only_subtest"],
+                cwd=tmp_path,
+                extra_env={"PBT_FAILURE_DIR": str(fdir_sh)},
+            )
+            out_sh = r_sh.stdout + r_sh.stderr
+            self.assertNotEqual(r_sh.returncode, 0, out_sh)
+            self.assertIn("FAILED (failures=1)", out_sh)
+            self.assertIn("    1", out_sh)
+            self.assertEqual(len(list(fdir_sh.glob("*.jsonl"))), 1)
+
+            # 6. Simulated pytest-9 result object: late skip after subTest failure, and only-subTest skip.
+            class _Pytest9LikeResult(unittest.TestResult):
+                def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+                    self.skipped.append((test, reason))
+                    raise unittest.SkipTest(reason)
+
+            class _P9Cases(unittest.TestCase):
+                @given(gen.int(0, 100))
+                @settings(max_runs=1, seed=49, failure_dir="none")
+                def test_late(self, x: int) -> None:
+                    with self.subTest(kind="req"):
+                        self.assertLess(x, 0)
+                    self.skipTest("opt")
+
+                @given(gen.int(0, 100))
+                @settings(max_runs=1, seed=49, failure_dir="none")
+                def test_only_skip(self, x: int) -> None:
+                    with self.subTest(kind="only"):
+                        self.skipTest("off")
+
+            res_late = _Pytest9LikeResult()
+            _P9Cases("test_late").run(res_late)
+            self.assertEqual(len(res_late.failures), 1, res_late.errors)
+            self.assertEqual(len(res_late.skipped), 0)
+
+            res_only = _Pytest9LikeResult()
+            with self.assertRaises(unittest.SkipTest):
+                _P9Cases("test_only_skip").run(res_only)
+            self.assertEqual(len(res_only.failures), 0, res_only.failures)
+            self.assertEqual(len(res_only.errors), 0, res_only.errors)
+            self.assertEqual(len(res_only.skipped), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
