@@ -1196,3 +1196,184 @@ def test_consistency_check_reports_git_errors_and_missing_git(
     errs = wb.check_consistency(no_git_repo)
     assert any("git" in e.lower() for e in errs), f"unexpected errors: {errs}"
     assert wb.main(["--check", "--repo-root", str(no_git_repo)]) == 1
+
+
+def test_linux_platform_tag_override_rejects_unversioned_linux_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Direct validation must reject unversioned and non-PEP-600 tags as well as lower glibc floors
+    with pytest.raises(RuntimeError, match="manylinux_<major>_<minor>_x86_64"):
+        linux_builder.validate_platform_tag_override("linux_x86_64", (2, 39))
+    with pytest.raises(RuntimeError, match="manylinux_2_39_x86_64"):
+        linux_builder.validate_platform_tag_override("linux_x86_64", (2, 39))
+    for bad_tag in ("manylinux2014_x86_64", "musllinux_1_2_x86_64", "manylinux_2_38_x86_64"):
+        with pytest.raises(RuntimeError):
+            linux_builder.validate_platform_tag_override(bad_tag, (2, 39))
+
+    # Equal or higher versioned manylinux tags still succeed
+    linux_builder.validate_platform_tag_override("manylinux_2_39_x86_64", (2, 39))
+    linux_builder.validate_platform_tag_override("manylinux_2_40_x86_64", (2, 39))
+
+    repo = _make_synthetic_repo(tmp_path / "repo")
+    tear_bin = _make_fake_tear_script(tmp_path / "tear")
+    pbt_so = tmp_path / "libtear_pbt_ffi.so"
+    pbt_so.write_bytes(b"FAKE_SO")
+
+    monkeypatch.setattr(linux_builder, "preflight_linux_tools", lambda **_kw: None)
+    monkeypatch.setattr(linux_builder, "verify_elf_x86_64", lambda _p: "X86-64")
+    monkeypatch.setattr(linux_builder, "verify_manylinux_deps", lambda _p: ["libc.so.6"])
+    monkeypatch.setattr(linux_builder, "verify_tear_binary_version", lambda _p, _v: None)
+    monkeypatch.setattr(
+        linux_builder,
+        "detect_elf_glibc_version",
+        lambda p: (2, 39) if p.name == "tear" else (2, 34),
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")  # skip live Linux dlopen in this tag test
+
+    # CLI must refuse --platform-tag linux_x86_64 both with and without --skip-binary-checks
+    for extra_flags, out_name in (
+        ([], "dist-linux-tag"),
+        (["--skip-binary-checks"], "dist-linux-tag-skip-checks"),
+    ):
+        out_bad = tmp_path / out_name
+        rc = linux_builder.main(
+            [
+                "--repo-root",
+                str(repo),
+                "--out-dir",
+                str(out_bad),
+                "--tear-bin",
+                str(tear_bin),
+                "--pbt-lib",
+                str(pbt_so),
+                "--platform-tag",
+                "linux_x86_64",
+                "--skip-build",
+                *extra_flags,
+            ]
+        )
+        err_out = capsys.readouterr().err
+        assert rc == 2, f"expected exit 2 for --platform-tag linux_x86_64, got {rc} (stderr={err_out!r})"
+        assert "linux_x86_64" in err_out
+        assert "manylinux_<major>_<minor>_x86_64" in err_out
+        assert not out_bad.exists() or list(out_bad.glob("*.whl")) == []
+
+    # Equal and higher versioned manylinux_X_Y_x86_64 overrides continue to succeed
+    for ok_tag in ("manylinux_2_39_x86_64", "manylinux_2_40_x86_64"):
+        out_ok = tmp_path / f"dist-{ok_tag}"
+        rc_ok = linux_builder.main(
+            [
+                "--repo-root",
+                str(repo),
+                "--out-dir",
+                str(out_ok),
+                "--tear-bin",
+                str(tear_bin),
+                "--pbt-lib",
+                str(pbt_so),
+                "--platform-tag",
+                ok_tag,
+                "--skip-build",
+            ]
+        )
+        capsys.readouterr()
+        assert rc_ok == 0
+        assert (out_ok / f"tear_cli-0.4.0-py3-none-{ok_tag}.whl").is_file()
+        assert (out_ok / f"tear_pbt-0.4.0-py3-none-{ok_tag}.whl").is_file()
+
+
+def test_tear_cli_symlink_parent_traversal_matches_os_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX symlink semantics test")
+
+    cwd_dir = tmp_path / "work"
+    current_dir = cwd_dir / "current"
+    current_bin = current_dir / "bin"
+    current_bin.mkdir(parents=True)
+
+    _make_fake_tear_script(cwd_dir / "tear", version="0.3.1")
+    new_tear = _make_fake_tear_script(current_dir / "tear", version="0.4.0")
+    (cwd_dir / "alias").symlink_to("current/bin")
+    (cwd_dir / "broken_alias").symlink_to("no_such_dir")
+
+    # Symlink followed by '..' in relative and absolute TEAR_BIN overrides
+    for raw_override in (
+        "./alias/../tear",
+        "alias/../tear",
+        str(cwd_dir / "alias" / ".." / "tear"),
+    ):
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setenv("TEAR_BIN", raw_override)
+        resolved = tear_cli.binary_path()
+        assert resolved.is_absolute()
+        assert resolved.resolve() == new_tear.resolve(), (
+            f"TEAR_BIN={raw_override!r} resolved to {resolved}, expected {new_tear}"
+        )
+
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "TEAR_BIN": raw_override,
+            "PYTHONPATH": str(CLI_SRC_DIR),
+        }
+        main_proc = subprocess.run(
+            [sys.executable, "-c", "import tear_cli; raise SystemExit(tear_cli.main(['--version']))"],
+            cwd=cwd_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert main_proc.stdout.strip() == "tear 0.4.0"
+
+        mod_proc = subprocess.run(
+            [sys.executable, "-m", "tear_cli", "--version"],
+            cwd=cwd_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert mod_proc.stdout.strip() == "tear 0.4.0"
+
+    # Broken symlink or missing directory followed by `..` must NOT fall back to cwd/tear
+    monkeypatch.chdir(cwd_dir)
+    for bad_override in ("./broken_alias/../tear", "./missing_dir/../tear"):
+        monkeypatch.setenv("TEAR_BIN", bad_override)
+        with pytest.raises(FileNotFoundError, match="TEAR_BIN"):
+            tear_cli.binary_path()
+
+    # PATH entry containing symlink/.. also resolves via OS traversal rather than lexical collapse
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.delenv("TEAR_BIN", raising=False)
+    monkeypatch.setattr(tear_cli, "_candidate_script_dirs", lambda: [tmp_path / "empty-scripts"])
+    monkeypatch.setenv("PATH", f"./alias/..{os.pathsep}/usr/bin{os.pathsep}/bin")
+    path_resolved = tear_cli.binary_path()
+    assert path_resolved.is_absolute()
+    assert path_resolved.resolve() == new_tear.resolve()
+
+    # Venv symlinked bin/python3 must still prefer venv/bin/tear over base interpreter's bin/tear
+    base_bin = tmp_path / "base" / "bin"
+    venv_root = tmp_path / "venv"
+    venv_bin = venv_root / "bin"
+    base_bin.mkdir(parents=True)
+    venv_bin.mkdir(parents=True)
+    base_py = base_bin / "python3"
+    base_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    base_py.chmod(0o755)
+    _make_fake_tear_script(base_bin / "tear", version="0.3.1")
+    venv_tear = _make_fake_tear_script(venv_bin / "tear", version="0.4.0")
+    venv_py = venv_bin / "python3"
+    venv_py.symlink_to(base_py)
+
+    monkeypatch.undo()
+    monkeypatch.delenv("TEAR_BIN", raising=False)
+    monkeypatch.setattr(tear_cli, "_is_user_install", lambda: False)
+    monkeypatch.setattr(sysconfig, "get_path", lambda _name, *_a, **_kw: str(tmp_path / "no-scripts"))
+    monkeypatch.setattr(sys, "executable", str(venv_py))
+    monkeypatch.setattr(sys, "prefix", str(venv_root))
+    venv_resolved = tear_cli.binary_path()
+    assert venv_resolved.is_absolute()
+    assert venv_resolved.resolve() == venv_tear.resolve()
+

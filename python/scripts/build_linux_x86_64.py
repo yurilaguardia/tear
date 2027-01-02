@@ -61,7 +61,7 @@ ALLOWED_MANYLINUX_LIBS = frozenset(
 _MACHINE_RE = re.compile(r"^\s*Machine:\s*(.+?)\s*$", re.MULTILINE)
 _NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 _GLIBC_VER_RE = re.compile(r"\bGLIBC_(\d+)\.(\d+)(?:\.\d+)?\b")
-_PLATFORM_TAG_RE = re.compile(r"^(?:manylinux_\d+_\d+|linux)_x86_64$")
+_PLATFORM_TAG_RE = re.compile(r"^manylinux_\d+_\d+_x86_64$")
 
 
 def parse_elf_machine(readelf_header_output: str) -> str:
@@ -279,10 +279,17 @@ def validate_platform_tag_override(
     platform_tag: str,
     required_glibc: tuple[int, int],
 ) -> None:
-    """Reject a manylinux --platform-tag claiming a lower glibc version than required_glibc."""
+    """Reject an unversioned or too-low --platform-tag for required_glibc."""
+    min_tag = f"manylinux_{required_glibc[0]}_{required_glibc[1]}_x86_64"
     override_glibc = _parse_glibc_from_tag(platform_tag)
-    if override_glibc is not None and override_glibc < required_glibc:
-        min_tag = f"manylinux_{required_glibc[0]}_{required_glibc[1]}_x86_64"
+    if override_glibc is None:
+        raise RuntimeError(
+            f"--platform-tag {platform_tag!r} omits a glibc compatibility floor; "
+            f"Linux wheels must use a versioned manylinux_<major>_<minor>_x86_64 tag "
+            f"at or above glibc {required_glibc[0]}.{required_glibc[1]} "
+            f"(minimum valid tag: {min_tag})"
+        )
+    if override_glibc < required_glibc:
         raise RuntimeError(
             f"--platform-tag {platform_tag!r} claims glibc {override_glibc[0]}.{override_glibc[1]}, "
             f"but binaries require at least glibc {required_glibc[0]}.{required_glibc[1]} "
@@ -349,7 +356,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.platform_tag is not None and not _PLATFORM_TAG_RE.match(args.platform_tag):
         print(
             f"error: invalid --platform-tag {args.platform_tag!r}; "
-            "expected manylinux_<major>_<minor>_x86_64 or linux_x86_64",
+            "Linux wheels must use a versioned manylinux_<major>_<minor>_x86_64 tag "
+            "(unversioned tags such as linux_x86_64 omit the glibc compatibility floor)",
             file=sys.stderr,
         )
         return 2

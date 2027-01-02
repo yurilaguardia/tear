@@ -45,7 +45,7 @@ python3 python/scripts/build_linux_x86_64.py
 
 - **Outputs**: `python/dist/linux-x86_64/` (`tear`, `tear_host`, `tear_pbt`, and `tear_cli`).
 - **Build requirements**: Python `>= 3.11`, Rust `1.98.1` (`rustup toolchain install 1.98.1 --profile minimal`), and `build-essential` (`cc` and `readelf`) — zero third-party Python build packages required.
-- **Target Linux versions**: x86_64 glibc Linux distributions whose glibc is at least the highest `GLIBC_2.XX` symbol version actually required by the binaries built on that machine, with a `manylinux_2_17_x86_64` floor and an optional `--platform-tag` override (overrides lower than the detected symbol floor are rejected):
+- **Target Linux versions**: x86_64 glibc Linux distributions whose glibc is at least the highest `GLIBC_2.XX` symbol version actually required by the binaries built on that machine, with a `manylinux_2_17_x86_64` floor and an optional versioned `manylinux_<major>_<minor>_x86_64` `--platform-tag` override (unversioned tags such as `linux_x86_64` and overrides lower than the detected symbol floor are rejected):
   - Built on **Ubuntu 22.04**: computes the actual required symbol floor (for example `manylinux_2_34_x86_64` observed on Ubuntu 22.04, running on Ubuntu 22.04+, Debian 12+, and other x86_64 distros with glibc `>= 2.34`).
   - Built on **Ubuntu 24.04**: tagged `manylinux_2_39_x86_64` (runs on Ubuntu 24.04+ and other x86_64 distros with glibc `>= 2.39`).
   - The script verifies with `readelf` that only PEP 600 baseline system libraries are linked and computes the tag automatically (override with a higher `--platform-tag <tag>` if needed).

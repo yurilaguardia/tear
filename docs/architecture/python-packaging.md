@@ -58,7 +58,7 @@ Both native components (`tear` and `libtear_pbt_ffi`) have no CPython C-API depe
 - Verifies both ELF binaries via `readelf`:
   - `readelf -h`: machine is `x86-64`.
   - `readelf -d`: `DT_NEEDED` entries contain only PEP 600 baseline system libraries (`libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `librt.so.1`, `libgcc_s.so.1`, `ld-linux-x86-64.so.2`). Any extra shared library (for example `libssl.so.3` or `libstdc++.so.6`) fails the build.
-  - `readelf --version-info`: finds the highest required `GLIBC_<major>.<minor>` symbol version across both `tear` and `libtear_pbt_ffi.so`, applies a floor of `2.17`, and emits the honest PEP 600 tag `manylinux_<major>_<minor>_x86_64` (for example `manylinux_2_34_x86_64` observed on Ubuntu 22.04, or `manylinux_2_39_x86_64` on Ubuntu 24.04). An explicit `--platform-tag` override is supported as long as it does not claim a lower glibc version than the detected symbol floor.
+  - `readelf --version-info`: finds the highest required `GLIBC_<major>.<minor>` symbol version across both `tear` and `libtear_pbt_ffi.so`, applies a floor of `2.17`, and emits the honest PEP 600 tag `manylinux_<major>_<minor>_x86_64` (for example `manylinux_2_34_x86_64` observed on Ubuntu 22.04, or `manylinux_2_39_x86_64` on Ubuntu 24.04). An explicit versioned `manylinux_<major>_<minor>_x86_64` `--platform-tag` override is supported as long as it is at or above the detected symbol floor (unversioned tags such as `linux_x86_64` are rejected).
 - Verifies `tear --version` matches `crates/tear-cli/Cargo.toml`, runs `verify_pbt_lib_abi` on `libtear_pbt_ffi.so` when executing on Linux x86_64, and emits all four wheels into `python/dist/linux-x86_64/`.
 
 ## 5. Alternatives considered and rejected
