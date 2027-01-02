@@ -72,6 +72,13 @@ On failure, `PropertyFailureError` and `HealthCheckError` (both subclasses of `P
 
 ---
 
+## Known Limits
+
+- **Duplicate module suffix under non-importable `unittest discover -s`:** when discovery runs against a non-importable directory containing two files with the exact same basename, test class name, and method name in nested subfolders (e.g. `tests/test_orders.py` and `tests/europe/test_orders.py`), `unittest`'s `-k '*<test_id>'` filter can match both owners. Put the discovery root on `PYTHONPATH` or invoke the exact dotted module target directly.
+- **Pre-upgrade regular-file `.jsonl.lock`:** lock files use atomic lock directories; if an interrupted writer from an earlier version left behind a stale regular `.jsonl.lock` file, remove that stale file once after confirming no writer is running.
+
+---
+
 ## Verification
 
 ```sh

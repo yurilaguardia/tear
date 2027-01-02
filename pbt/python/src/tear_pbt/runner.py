@@ -328,90 +328,19 @@ def _quote_cmd_arg(value: str) -> str:
     return shell_quote(value)
 
 
-def _replay_command_path(file_path: str) -> str:
-    for target, base in (
-        (file_path, os.getcwd()),
-        (os.path.realpath(file_path), os.path.realpath(os.getcwd())),
+def _replay_command_path(file_path: str, base: str | None = None) -> str:
+    cwd = os.getcwd() if base is None else base
+    for target, root in (
+        (file_path, cwd),
+        (os.path.realpath(file_path), os.path.realpath(cwd)),
     ):
         try:
-            rel = os.path.relpath(target, base).replace("\\", "/")
+            rel = os.path.relpath(target, root).replace("\\", "/")
         except ValueError:
             rel = ""
         if rel and not rel.startswith("..") and not os.path.isabs(rel):
             return rel
     return file_path.replace("\\", "/")
-
-
-def _parse_unittest_discover_argv() -> tuple[bool, str | None, str | None]:
-    """Return (is_discover, start_dir, top_level_dir) if invoked via `unittest discover`."""
-    argv = sys.argv
-    if len(argv) < 2:
-        return False, None, None
-    argv0 = argv[0].replace("\\", "/")
-    main_mod = sys.modules.get("__main__")
-    spec_name = getattr(getattr(main_mod, "__spec__", None), "name", None)
-    is_ut_cli = (
-        spec_name in ("unittest.__main__", "unittest")
-        or argv0.endswith("/unittest/__main__.py")
-        or argv0.endswith("/unittest.py")
-        or argv0 == "unittest/__main__.py"
-    )
-    if not is_ut_cli:
-        return False, None, None
-    # Locate the first positional argument to unittest CLI.
-    idx = 1
-    while idx < len(argv) and argv[idx].startswith("-"):
-        if argv[idx] == "-k":
-            idx += 2
-        else:
-            idx += 1
-    if idx >= len(argv) or argv[idx] != "discover":
-        return False, None, None
-
-    start_dir: str | None = None
-    top_level: str | None = None
-    positionals: list[str] = []
-    i = idx + 1
-    after_double_dash = False
-    while i < len(argv):
-        arg = argv[i]
-        if after_double_dash:
-            positionals.append(arg)
-            i += 1
-            continue
-        if arg == "--":
-            after_double_dash = True
-            i += 1
-        elif arg in ("-s", "--start-directory") and i + 1 < len(argv):
-            start_dir = argv[i + 1]
-            i += 2
-        elif arg.startswith("--start-directory="):
-            start_dir = arg.split("=", 1)[1]
-            i += 1
-        elif arg.startswith("-s") and len(arg) > 2:
-            start_dir = arg[2:]
-            i += 1
-        elif arg in ("-t", "--top-level-directory") and i + 1 < len(argv):
-            top_level = argv[i + 1]
-            i += 2
-        elif arg.startswith("--top-level-directory="):
-            top_level = arg.split("=", 1)[1]
-            i += 1
-        elif arg.startswith("-t") and len(arg) > 2:
-            top_level = arg[2:]
-            i += 1
-        elif arg in ("-p", "--pattern", "-k") and i + 1 < len(argv):
-            i += 2
-        elif arg.startswith("-"):
-            i += 1
-        else:
-            positionals.append(arg)
-            i += 1
-    if start_dir is None and len(positionals) >= 1:
-        start_dir = positionals[0]
-    if top_level is None and len(positionals) >= 3:
-        top_level = positionals[2]
-    return True, start_dir, top_level
 
 
 def _module_importable_from_cwd(mod_name: str, src_file: str) -> bool:
@@ -446,41 +375,23 @@ def _unittest_command(tc: unittest.TestCase, test_file: str | None) -> str:
             return f"python3 {_quote_cmd_arg(_replay_command_path(script))} {_quote_cmd_arg(k_expr)}"
         return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
 
-    if test_file is not None and _module_importable_from_cwd(mod_name, test_file):
+    if test_file is None or _module_importable_from_cwd(mod_name, test_file):
         return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
 
-    is_discover, argv_start, argv_top = _parse_unittest_discover_argv()
-    if test_file is None and not is_discover:
-        return f"python3 -m unittest {_quote_cmd_arg(tc.id())}"
-
-    if argv_start is not None:
-        start_dir = argv_start
-    else:
-        rel = _replay_command_path(test_file) if test_file is not None else ""
-        if rel and not os.path.isabs(rel):
-            stem = rel[:-3] if rel.endswith(".py") else rel
-            path_parts = stem.split("/")
-            mod_parts = mod_name.split(".")
-            if len(path_parts) > len(mod_parts) and path_parts[-len(mod_parts) :] == mod_parts:
-                start_dir = "/".join(path_parts[: -len(mod_parts)]) or "."
-            else:
-                start_dir = os.path.dirname(rel) or "."
-        elif test_file is not None:
-            start_dir = os.path.dirname(test_file).replace("\\", "/") or "."
-        else:
-            start_dir = "."
-
-    filename = os.path.basename(test_file) if test_file is not None else "test*.py"
-    parts_cmd = [
-        "python3 -m unittest discover",
-        f"-s {_quote_cmd_arg(start_dir)}",
-    ]
-    if argv_top is not None:
-        parts_cmd.append(f"-t {_quote_cmd_arg(argv_top)}")
-    parts_cmd.append(f"-p {_quote_cmd_arg(filename)}")
-    # Leading '*' disables unittest's trailing '*' wildcard so sibling prefixes (e.g. test_price_extra) are not matched.
-    parts_cmd.append(f"-k {_quote_cmd_arg(f'*{tc.id()}')}")
-    return " ".join(parts_cmd)
+    path = Path(os.path.abspath(test_file))
+    mod_parts = mod_name.split(".")
+    trimmed = path.parent if path.name == "__init__.py" else path
+    start_path = (
+        trimmed.parents[len(mod_parts) - 1]
+        if len(trimmed.parts) > len(mod_parts)
+        else path.parent
+    )
+    start_dir = _replay_command_path(str(start_path)) or "."
+    # Leading '*' disables unittest's trailing '*' wildcard so sibling prefixes are not matched.
+    return (
+        f"python3 -m unittest discover -s {_quote_cmd_arg(start_dir)}"
+        f" -p {_quote_cmd_arg(path.name)} -k {_quote_cmd_arg(f'*{tc.id()}')}"
+    )
 
 
 def _find_unittest_case(
@@ -545,7 +456,29 @@ def _strip_pytest_phase(current_test: str) -> str:
     return text
 
 
-def _pytest_runner_prefix() -> str:
+def _find_pytest_item(expected_nodeid: str) -> tuple[str, str] | None:
+    frame = inspect.currentframe()
+    try:
+        depth = 0
+        while frame is not None and depth < 48:
+            f_locals = frame.f_locals
+            for key in ("pyfuncitem", "item", "self"):
+                obj = f_locals.get(key)
+                if obj is None or getattr(obj, "nodeid", None) != expected_nodeid:
+                    continue
+                path = getattr(obj, "path", None)
+                inv = getattr(getattr(obj, "config", None), "invocation_params", None)
+                inv_dir = getattr(inv, "dir", None)
+                if path is not None and inv_dir is not None:
+                    return str(path), str(inv_dir)
+            frame = frame.f_back
+            depth += 1
+    finally:
+        del frame
+    return None
+
+
+def _pytest_runner_prefix(base_dir: str | None = None) -> str:
     main_mod = sys.modules.get("__main__")
     spec = getattr(main_mod, "__spec__", None)
     spec_name = getattr(spec, "name", None)
@@ -559,7 +492,7 @@ def _pytest_runner_prefix() -> str:
     ):
         return "python3 -m pytest"
     if os.environ.get("PYTEST_XDIST_WORKER"):
-        cwd_raw = os.getcwd()
+        cwd_raw = os.getcwd() if base_dir is None else base_dir
         cwd_real = os.path.realpath(cwd_raw)
         for entry in sys.path:
             if not isinstance(entry, str):
@@ -569,7 +502,11 @@ def _pytest_runner_prefix() -> str:
     return "pytest"
 
 
-def _pytest_command_file(file_part: str) -> str:
+def _pytest_command_file(
+    file_part: str, item_info: tuple[str, str] | None = None
+) -> str:
+    if item_info is not None:
+        return _replay_command_path(item_info[0], base=item_info[1])
     norm_part = file_part.replace("\\", "/")
     cwd = Path.cwd().resolve()
     for base in (cwd, *cwd.parents):
@@ -597,10 +534,11 @@ def _detect_runner_defaults(
 
     if pytest_current:
         nodeid = _strip_pytest_phase(pytest_current)
-        prefix = _pytest_runner_prefix()
+        item_info = _find_pytest_item(nodeid)
+        prefix = _pytest_runner_prefix(item_info[1] if item_info is not None else None)
         if "::" in nodeid:
             file_part, rest = nodeid.split("::", 1)
-            cmd_file = _pytest_command_file(file_part)
+            cmd_file = _pytest_command_file(file_part, item_info)
             cmd_nodeid = f"{cmd_file}::{rest}"
             return PropertyOptions(
                 name=rest,
@@ -672,28 +610,36 @@ def _copy_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
         return args
 
 
-class _TrialSubtestResult:
-    """Intercept unittest subTest outcomes during a single PBT trial.
+class _TrialSubtestResult(unittest.TestResult):
+    """Trial-local TestResult isolating unittest subTest outcomes per PBT trial."""
 
-    Keeps `unittest.TestCase.subTest` natively active so `self.skipTest(...)` inside one
-    subtest skips only that subtest while capturing any subtest failure exception for tear_pbt
-    shrinking and reporting without polluting the outer runner's failure/skip counts.
-    """
-
-    def __init__(self, real_result: Any) -> None:
-        self._real = real_result
-        self.failfast = False
-        self.first_exc: BaseException | None = None
+    def __init__(self, skip_types: tuple[type[BaseException], ...]) -> None:
+        super().__init__()
+        self._skip_types = skip_types
+        self.failure: BaseException | None = None
+        self.skip: BaseException | None = None
+        self.passed = 0
+        self.skipped_count = 0
+        self.rejected = False
 
     def addSubTest(self, test: Any, subtest: Any, err: Any) -> None:
-        if err is not None and self.first_exc is None:
-            self.first_exc = err[1]
+        if err is None:
+            self.passed += 1
+            return
+        exc = err[1]
+        if isinstance(exc, self._skip_types):
+            self.skipped_count += 1
+            if self.skip is None:
+                self.skip = exc
+        elif isinstance(exc, FilterRejected):
+            self.rejected = True
+        elif self.failure is None:
+            self.failure = exc
 
     def addSkip(self, test: Any, reason: str) -> None:
-        pass
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._real, name)
+        self.skipped_count += 1
+        if self.skip is None:
+            self.skip = unittest.SkipTest(reason)
 
 
 class _PropertyDriver:
@@ -822,10 +768,8 @@ class _PropertyDriver:
             if self._unittest_case is not None
             else None
         )
-        subtest_proxy: _TrialSubtestResult | None = None
-        prev_result: Any = None
-        prev_success: Any = None
-        prev_expecting: Any = None
+        subtest_res: _TrialSubtestResult | None = None
+        prev_result = prev_success = prev_expecting = None
         has_expecting = False
         if (
             outcome_obj is not None
@@ -838,46 +782,80 @@ class _PropertyDriver:
             if has_expecting:
                 prev_expecting = outcome_obj.expecting_failure
                 outcome_obj.expecting_failure = False
-            subtest_proxy = _TrialSubtestResult(prev_result)
-            outcome_obj.result = subtest_proxy
+            subtest_res = _TrialSubtestResult(skip_types)
+            outcome_obj.result = subtest_res
 
         fail_types: tuple[type[BaseException], ...] = (
             (Exception, pytest_failed) if pytest_failed is not None else (Exception,)
         )
+        caught: BaseException | None = None
         try:
             result = self._spec.fn(*call_args)
             _reject_unrunnable_return(result)
-            if subtest_proxy is not None and subtest_proxy.first_exc is not None:
-                raise subtest_proxy.first_exc
-        except FilterRejected:
-            outcome: Any = OutcomeRejected()
-        except UsageError as exc:
-            self._usage_error = exc
-            outcome = OutcomeUsage(_error_message(exc))
-        except skip_types:
-            if is_post_failure_replay:
-                outcome = OutcomeRejected()
-            else:
-                raise
-        except fail_types as exc:
-            if src is not None:
-                self._drawn_failures += 1
-            handle = len(self._kept)
-            self._kept.append((args, src, exc))
-            outcome = OutcomeFailed(
-                origin=extract_failure_origin(exc, self._cfg.property_id),
-                message=_error_message(exc),
-                value=handle,
-            )
-        else:
-            outcome = OutcomePassed()
+        except BaseException as exc:
+            caught = exc
         finally:
-            if subtest_proxy is not None and outcome_obj is not None:
+            if subtest_res is not None and outcome_obj is not None:
                 outcome_obj.result = prev_result
                 outcome_obj.success = prev_success
                 if has_expecting:
                     outcome_obj.expecting_failure = prev_expecting
             _AMBIENT_CONTEXT.reset(token)
+
+        sub_fail = subtest_res.failure if subtest_res is not None else None
+        usage_exc = (
+            caught
+            if isinstance(caught, UsageError)
+            else (sub_fail if isinstance(sub_fail, UsageError) else None)
+        )
+        direct_fail = (
+            caught
+            if caught is not None
+            and isinstance(caught, fail_types)
+            and not isinstance(caught, (FilterRejected, *skip_types))
+            else None
+        )
+        fail_exc = sub_fail if sub_fail is not None else direct_fail
+
+        skip_exc = (
+            caught
+            if caught is not None and isinstance(caught, skip_types)
+            else (
+                subtest_res.skip
+                if subtest_res is not None
+                and subtest_res.skipped_count > 0
+                and subtest_res.passed == 0
+                else None
+            )
+        )
+
+        if usage_exc is not None:
+            self._usage_error = usage_exc
+            outcome: Any = OutcomeUsage(_error_message(usage_exc))
+        elif caught is not None and not isinstance(
+            caught, (*fail_types, *skip_types, FilterRejected)
+        ):
+            raise caught
+        elif fail_exc is not None:
+            if src is not None:
+                self._drawn_failures += 1
+            handle = len(self._kept)
+            self._kept.append((args, src, fail_exc))
+            outcome = OutcomeFailed(
+                origin=extract_failure_origin(fail_exc, self._cfg.property_id),
+                message=_error_message(fail_exc),
+                value=handle,
+            )
+        elif isinstance(caught, FilterRejected) or (
+            caught is None and subtest_res is not None and subtest_res.rejected
+        ):
+            outcome = OutcomeRejected()
+        elif skip_exc is not None:
+            if not is_post_failure_replay:
+                raise skip_exc
+            outcome = OutcomeRejected()
+        else:
+            outcome = OutcomePassed()
 
         self._report_trial(run, src, cx, outcome, started_ms)
 
@@ -1308,6 +1286,14 @@ def _make_decorated_test(
             for lbl, pct in meta.covers:
                 cover_map[lbl] = pct
             merged_opts = merge_options(merged_opts, PropertyOptions(cover=cover_map))
+        if merged_opts.env is not None:
+            ambient_replay = (os.environ.get("PBT_REPLAY") or "").strip()
+            existing_replay = (merged_opts.env.get("PBT_REPLAY") or "").strip()
+            if ambient_replay and not existing_replay:
+                merged_opts = merge_options(
+                    merged_opts,
+                    PropertyOptions(env={**merged_opts.env, "PBT_REPLAY": ambient_replay}),
+                )
 
         pinned = _build_pinned(meta)
         self_arg = outer_args[0] if outer_args else None

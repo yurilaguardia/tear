@@ -757,3 +757,325 @@ def test_pytest_inherited_method_from_subdir_and_xdist_module_prefix(
     # Without cwd on sys.path in xdist worker (bare `pytest -n ...`), keeps bare `pytest`.
     monkeypatch.setattr(sys, "path", [str(specs), "/usr/lib/python"])
     assert _pytest_runner_prefix() == "pytest"
+
+
+@pytest.mark.parametrize(
+    "env_expr",
+    [
+        '{"PBT_MAX_RUNS": "1", "PBT_SEED": "49"}',
+        "{}",
+        "dict(os.environ)",
+    ],
+)
+def test_pytest_settings_env_honors_shell_replay(tmp_path: Path, env_expr: str) -> None:
+    import shutil
+
+    trace = tmp_path / "visits.txt"
+    # 1. Single-visit shrink replay under @settings(env=...)
+    (tmp_path / "test_shrink.py").write_text(
+        "import os\n"
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        f"@settings(env={env_expr}, seed=49, max_runs=1, failure_dir='none')\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_price(x: int) -> None:\n"
+        "    with open(os.environ['TRACE_PATH'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(f'{x}\\n')\n"
+        "    assert x < 1\n",
+        encoding="utf-8",
+    )
+    r1 = _run_pytest_subprocess(
+        ["-q", "test_shrink.py"],
+        cwd=tmp_path,
+        extra_env={"TRACE_PATH": str(trace)},
+    )
+    out1 = r1.stdout + r1.stderr
+    assert r1.returncode != 0, out1
+    m1 = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        out1,
+    )
+    assert m1 is not None, out1
+    tok1 = m1.group(1)
+    target1 = shlex.split(m1.group(2).strip())
+
+    trace.unlink(missing_ok=True)
+    r_rep = _run_pytest_subprocess(
+        target1,
+        cwd=tmp_path,
+        extra_env={"TRACE_PATH": str(trace), "PBT_REPLAY": tok1, "PBT_SEED": "1"},
+    )
+    assert r_rep.returncode != 0, r_rep.stdout + r_rep.stderr
+    assert trace.read_text(encoding="utf-8").splitlines() == ["1"]
+
+    # 2. Saved witness replayed on a clean checkout without .tear-failures
+    orig = tmp_path / "orig"
+    orig.mkdir()
+    (orig / "test_clean.py").write_text(
+        "import os\n"
+        "from tear_pbt import gen, given, settings\n"
+        "\n"
+        f"@settings(env={env_expr.replace(', \"PBT_SEED\": \"49\"', '')}, "
+        "seed=int(os.getenv('INITIAL_SEED', '1')), max_runs=1, failure_dir='.tear-failures')\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_witness(x: int) -> None:\n"
+        "    with open(os.environ['TRACE_PATH'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(f'{x}\\n')\n"
+        "    assert x != 42\n",
+        encoding="utf-8",
+    )
+    clean = tmp_path / "clean"
+    shutil.copytree(orig, clean)
+
+    trace.unlink(missing_ok=True)
+    r_save = _run_pytest_subprocess(
+        ["-q", "test_clean.py"],
+        cwd=orig,
+        extra_env={"TRACE_PATH": str(trace), "INITIAL_SEED": "49", "PBT_FAILURE_DIR": ".tear-failures"},
+    )
+    assert r_save.returncode != 0, r_save.stdout + r_save.stderr
+
+    trace.unlink(missing_ok=True)
+    r_db = _run_pytest_subprocess(
+        ["-q", "test_clean.py"],
+        cwd=orig,
+        extra_env={"TRACE_PATH": str(trace), "PBT_FAILURE_DIR": ".tear-failures"},
+    )
+    out_db = r_db.stdout + r_db.stderr
+    assert r_db.returncode != 0, out_db
+    m_db = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        out_db,
+    )
+    assert m_db is not None, out_db
+    tok_db = m_db.group(1)
+    target_db = shlex.split(m_db.group(2).strip())
+
+    trace.unlink(missing_ok=True)
+    r_clean = _run_pytest_subprocess(
+        target_db,
+        cwd=clean,
+        extra_env={"TRACE_PATH": str(trace), "PBT_REPLAY": tok_db, "PBT_FAILURE_DIR": ".tear-failures"},
+    )
+    assert r_clean.returncode != 0, r_clean.stdout + r_clean.stderr
+    assert trace.read_text(encoding="utf-8").splitlines() == ["42"]
+
+
+def test_imperative_check_env_remains_isolated_from_ambient_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tear_pbt import Atom, PlainTape, encode_token
+
+    monkeypatch.setenv("PBT_REPLAY", "not-a-valid-token")
+    seen: list[int] = []
+    report = check(
+        gen.int(0, 10),
+        lambda x: seen.append(x),
+        seed=1,
+        max_runs=3,
+        failure_dir="none",
+        env={},
+    )
+    assert report.status == "passed"
+    assert len(seen) == 3
+
+    # Decorated @settings(env={"PBT_REPLAY": ...}) keeps its explicit token over ambient PBT_REPLAY.
+    tok = encode_token(1, PlainTape([Atom(7, 11, 0)]))
+    dec_seen: list[int] = []
+
+    @given(gen.int(0, 10))
+    @settings(env={"PBT_REPLAY": tok}, failure_dir="none")
+    def dec_prop(x: int) -> None:
+        dec_seen.append(x)
+
+    dec_prop()
+    assert dec_seen == [7]
+
+
+def test_pytest_subtest_pytest_skip_precedence(tmp_path: Path) -> None:
+    import unittest
+
+    class _Pytest9LikeResult(unittest.TestResult):
+        def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+            self.skipped.append((test, reason))
+            raise unittest.SkipTest(reason)
+
+        def addError(self, test: unittest.TestCase, err: object) -> None:
+            if isinstance(err, tuple) and len(err) >= 2 and isinstance(err[1], pytest.skip.Exception):
+                self.skipped.append((test, str(err[1])))
+                return
+            super().addError(test, err)  # type: ignore[arg-type]
+
+    db_dir = tmp_path / "db"
+
+    class _MixedCases(unittest.TestCase):
+        @given(gen.int(0, 100))
+        @settings(max_runs=1, seed=49, failure_dir=str(db_dir))
+        def test_pytest_skip_then_fail(self, x: int) -> None:
+            with self.subTest(kind="optional"):
+                pytest.skip("optional backend missing")
+            with self.subTest(kind="required"):
+                self.assertLess(x, 0)
+
+        @given(gen.int(0, 100))
+        @settings(max_runs=1, seed=49, failure_dir=str(db_dir))
+        def test_pytest_skip_only(self, x: int) -> None:
+            with self.subTest(kind="only"):
+                pytest.skip("temporarily off")
+
+    res_fail = _Pytest9LikeResult()
+    _MixedCases("test_pytest_skip_then_fail").run(res_fail)
+    assert len(res_fail.failures) == 1, (res_fail.failures, res_fail.errors, res_fail.skipped)
+    assert len(res_fail.skipped) == 0
+    assert "PropertyFailureError" in res_fail.failures[0][1]
+    assert "    0" in res_fail.failures[0][1]
+    assert len(list(db_dir.glob("*.jsonl"))) == 1
+
+    res_only = _Pytest9LikeResult()
+    _MixedCases("test_pytest_skip_only").run(res_only)
+    assert len(res_only.failures) == 0
+    assert len(res_only.errors) == 0
+    assert len(res_only.skipped) == 1
+
+
+def test_pytest_replay_command_with_chdir_fixture_and_nearer_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from tear_pbt.runner import _pytest_runner_prefix
+
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    trace = tmp_path / "visits.txt"
+
+    # 1. Fixture calling monkeypatch.chdir(tmp_path) when running from tests/ under root pytest.ini
+    (tests_dir / "test_paths.py").write_text(
+        "import os\n"
+        "import pytest\n"
+        "from tear_pbt import gen, given\n"
+        "\n"
+        "@pytest.fixture\n"
+        "def workspace(tmp_path, monkeypatch):\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    return tmp_path\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_files(workspace, x: int) -> None:\n"
+        "    with open(os.environ['TRACE_PATH'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(f'{x}\\n')\n"
+        "    assert x != 42\n",
+        encoding="utf-8",
+    )
+
+    launchers: list[tuple[list[str], str]] = [([sys.executable, "-m", "pytest"], "python3 -m pytest")]
+    pytest_bin = shutil.which("pytest")
+    if pytest_bin is not None:
+        launchers.append(([pytest_bin], "pytest"))
+
+    for argv_prefix, expected_prefix in launchers:
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(PBT_SRC),
+            "TRACE_PATH": str(trace),
+            "PBT_FAILURE_DIR": "none",
+            "PBT_SEED": "49",
+            "PBT_MAX_RUNS": "1",
+        }
+        for k in ("PBT_REPLAY", "PYTEST_CURRENT_TEST"):
+            env.pop(k, None)
+        trace.unlink(missing_ok=True)
+        res = subprocess.run(
+            [*argv_prefix, "-q", "test_paths.py"],
+            cwd=str(tests_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        out = res.stdout + res.stderr
+        assert res.returncode != 0, out
+        m = re.search(
+            rf"Replay natively:\s+PBT_REPLAY=(\S+)\s+{re.escape(expected_prefix)}\s+(.+)",
+            out,
+        )
+        assert m is not None, f"expected {expected_prefix!r} replay in:\n{out}"
+        tok = m.group(1)
+        target = shlex.split(m.group(2).strip())
+        assert target == ["test_paths.py::test_files"], target
+
+        trace.unlink(missing_ok=True)
+        rep = subprocess.run(
+            [*argv_prefix, "-q", *target],
+            cwd=str(tests_dir),
+            env={**env, "PBT_REPLAY": tok, "PBT_SEED": "1"},
+            capture_output=True,
+            text=True,
+        )
+        assert rep.returncode != 0, rep.stdout + rep.stderr
+        assert trace.read_text(encoding="utf-8").splitlines() == ["42"]
+
+    # 2. Nearer same-named file: tests/test_item.py vs service/tests/test_item.py
+    service_tests = tmp_path / "service" / "tests"
+    service_tests.mkdir(parents=True)
+    (tests_dir / "test_item.py").write_text(
+        "import os\n"
+        "from tear_pbt import gen, given\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_item(x: int) -> None:\n"
+        "    with open(os.environ['TRACE_PATH'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(f'root:{x}\\n')\n"
+        "    assert x != 42\n",
+        encoding="utf-8",
+    )
+    (service_tests / "test_item.py").write_text(
+        "import os\n"
+        "from tear_pbt import gen, given\n"
+        "\n"
+        "@given(gen.int(0, 100))\n"
+        "def test_item(x: int) -> None:\n"
+        "    with open(os.environ['TRACE_PATH'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(f'service:{x}\\n')\n"
+        "    assert x >= 0\n",
+        encoding="utf-8",
+    )
+
+    trace.unlink(missing_ok=True)
+    res_rel = _run_pytest_subprocess(
+        ["-q", "../tests/test_item.py"],
+        cwd=tmp_path / "service",
+        extra_env={"TRACE_PATH": str(trace), "PBT_FAILURE_DIR": "none", "PBT_SEED": "49", "PBT_MAX_RUNS": "1"},
+    )
+    out_rel = res_rel.stdout + res_rel.stderr
+    assert res_rel.returncode != 0, out_rel
+    m_rel = re.search(
+        r"Replay natively:\s+PBT_REPLAY=(\S+)\s+(?:python3\s+-m\s+)?pytest\s+(.+)",
+        out_rel,
+    )
+    assert m_rel is not None, out_rel
+    tok_rel = m_rel.group(1)
+    target_rel = shlex.split(m_rel.group(2).strip())
+
+    trace.unlink(missing_ok=True)
+    rep_rel = _run_pytest_subprocess(
+        ["-q", *target_rel],
+        cwd=tmp_path / "service",
+        extra_env={"TRACE_PATH": str(trace), "PBT_FAILURE_DIR": "none", "PBT_REPLAY": tok_rel, "PBT_SEED": "1"},
+    )
+    out_rep_rel = rep_rel.stdout + rep_rel.stderr
+    assert rep_rel.returncode != 0, out_rep_rel
+    assert "this token belongs to" not in out_rep_rel
+    assert trace.read_text(encoding="utf-8").splitlines() == ["root:42"]
+
+    # 3. xdist worker prefix uses invocation base_dir even if fixture chdir'd elsewhere
+    class _FakeMain:
+        __spec__ = None
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setitem(sys.modules, "__main__", _FakeMain())
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(sys, "path", [str(tests_dir), "/usr/lib/python"])
+    assert _pytest_runner_prefix(base_dir=str(tests_dir)) == "python3 -m pytest"

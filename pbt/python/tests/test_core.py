@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from array import array
 import math
+import os
 from pathlib import Path
 import threading
 import pytest
@@ -628,21 +629,36 @@ def test_gitignore_ignores_linux_and_windows_native_libs(tmp_path: Path) -> None
         (repo / "pbt" / "python").mkdir(parents=True)
         shutil.copy2(gitignore, repo / "pbt" / "python" / ".gitignore")
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        global_excludes = tmp_path / "global_excludes"
+        global_excludes.write_text("*.dylib\n", encoding="utf-8")
+        global_cfg = tmp_path / "global_gitconfig"
+        global_cfg.write_text(f"[core]\n\texcludesFile = {global_excludes}\n", encoding="utf-8")
+        git_env = {**os.environ, "GIT_CONFIG_GLOBAL": str(global_cfg)}
         for rel in (
             "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.so",
             "pbt/python/src/tear_pbt/_core/tear_pbt_ffi.dll",
         ):
             proc = subprocess.run(
-                ["git", "-C", str(repo), "check-ignore", rel],
+                ["git", "-c", "core.excludesFile=/dev/null", "-C", str(repo), "check-ignore", rel],
                 capture_output=True,
                 text=True,
+                env=git_env,
                 check=False,
             )
             assert proc.returncode == 0, f"expected {rel} to be gitignored: {proc.stderr}"
         dylib_proc = subprocess.run(
-            ["git", "-C", str(repo), "check-ignore", "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.dylib"],
+            [
+                "git",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "-C",
+                str(repo),
+                "check-ignore",
+                "pbt/python/src/tear_pbt/_core/libtear_pbt_ffi.dylib",
+            ],
             capture_output=True,
             text=True,
+            env=git_env,
             check=False,
         )
         assert dylib_proc.returncode == 1, "macOS .dylib must not be gitignored"
