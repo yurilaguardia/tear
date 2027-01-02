@@ -36,6 +36,7 @@ from tear_host import (
     StepSchedules,
     Test,
     TestInfo,
+    TurnRequest,
     World,
     async_round,
     decode_reassembled_reply,
@@ -781,28 +782,49 @@ def test_host_hooks_returning_gather_create_task_and_running_loop_futures() -> N
         app[0] += 1
         return 1
 
-    for mode in ("gather-sync-open", "gather-async-open", "create-task", "running-loop-task"):
+    for mode in (
+        "gather-sync-open",
+        "gather-async-open",
+        "create-task",
+        "running-loop-task",
+        "sync-lazy-coro",
+        "sync-same-loop-future",
+    ):
 
-        class _FutureHost(Host[list[int], str, Any, None]):
+        class _FutureHost(Host[dict[str, Any], str, Any, None]):
             def __init__(self, m: str) -> None:
                 self._mode = m
 
-            if mode == "gather-sync-open":
+            if mode in ("gather-sync-open", "sync-lazy-coro"):
 
-                def open(self, ctx: HostCtx) -> list[int]:
-                    return [0]
+                def open(self, ctx: HostCtx) -> dict[str, Any]:
+                    return {"count": [0], "loop": None}
 
             else:
 
-                async def open(self, ctx: HostCtx) -> list[int]:
-                    return [0]
+                async def open(self, ctx: HostCtx) -> dict[str, Any]:
+                    return {"count": [0], "loop": asyncio.get_running_loop()}
 
-            def act(self, app: list[int], action: str, ctx: HostCtx) -> Any:
-                if self._mode in ("gather-sync-open", "gather-async-open"):
-                    return asyncio.gather(_inc(app))
-                if self._mode == "create-task":
-                    return asyncio.create_task(_inc(app))
-                return asyncio.get_running_loop().create_task(_inc(app))
+            if mode in ("sync-lazy-coro", "sync-same-loop-future"):
+
+                def act(self, app: dict[str, Any], action: str, ctx: HostCtx) -> Any:
+                    if self._mode == "sync-lazy-coro":
+                        return _inc(app["count"])
+                    loop = app["loop"]
+                    assert loop is not None
+                    fut: asyncio.Future[int] = loop.create_future()
+                    app["count"][0] += 1
+                    fut.set_result(1)
+                    return fut
+
+            else:
+
+                async def act(self, app: dict[str, Any], action: str, ctx: HostCtx) -> Any:
+                    if self._mode in ("gather-sync-open", "gather-async-open"):
+                        return await asyncio.gather(_inc(app["count"]))
+                    if self._mode == "create-task":
+                        return await asyncio.create_task(_inc(app["count"]))
+                    return await asyncio.get_running_loop().create_task(_inc(app["count"]))
 
         class _FutureTest(Test[int, str]):
             def __init__(self, m: str) -> None:
@@ -825,7 +847,7 @@ def test_host_hooks_returning_gather_create_task_and_running_loop_futures() -> N
                 w.state += 1
 
             def check(self, w: World[int]) -> None:
-                expect_eq("count", w.app("db")[0], w.state)
+                expect_eq("count", w.app("db")["count"][0], w.state)
 
         sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
         # Run two consecutive warm trials to confirm clean loop lifecycle across trials.
@@ -910,16 +932,499 @@ def test_uncaught_exception_in_loop_callback_and_detached_task_fails_trial() -> 
             [
                 (1, OpenRequest(seed=1, now_ns=100, nodes=["main"], urls={}, data_dir="")),
                 (2, ActRequest(node="main", now_ns=200, action="write")),
-                (3, CloseRequest()),
+                (3, SettleRequest(node="main", now_ns=200)),
+                (4, CloseRequest()),
             ],
         )
         assert replies[0].ok is True
-        assert replies[1].ok is False, f"mode={mode} silently passed!"
-        assert replies[1].error is not None
-        assert replies[1].error.kind is expected_kind
+        failures = [r for r in (replies[1], replies[2]) if not r.ok]
+        assert len(failures) == 1, f"mode={mode} silently passed or failed twice: {[r.ok for r in replies]}"
+        failed = failures[0]
+        assert failed.error is not None
+        assert failed.error.kind is expected_kind
         if expected_name is not None:
-            assert replies[1].failure is not None
-            assert replies[1].failure.name == expected_name
+            assert failed.failure is not None
+            assert failed.failure.name == expected_name
         else:
-            assert "background boom" in replies[1].error.message
-        assert replies[2].ok is True
+            assert "background boom" in failed.error.message
+        assert replies[3].ok is True
+
+
+def test_open_callback_error_rolls_back_returned_app_and_prior_hosts() -> None:
+    leases: list[str] = []
+    events: list[str] = []
+
+    def _fail() -> None:
+        expect_eq("background", 1, 2)
+
+    class _LeaseHost(Host[list[str], str, int, None]):
+        def open(self, ctx: HostCtx) -> Any:
+            return self._acquire(ctx)
+
+        async def _acquire(self, ctx: HostCtx) -> list[str]:
+            expect_eq("pool-empty", len(leases), 0)
+            leases.append("conn")
+            events.append(f"open:{ctx.seed}")
+            if ctx.seed == 1:
+                asyncio.get_running_loop().call_soon(_fail)
+            return []
+
+        def act(self, app: list[str], action: str, ctx: HostCtx) -> int:
+            return 1
+
+        def close(self, app: list[str], ctx: HostCtx) -> None:
+            events.append(f"close:{ctx.seed}")
+            leases.pop()
+
+    class _LeaseTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="lease-rollback", hosts=[])
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"app": _LeaseHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("save")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("app", action)
+
+    # Seed 1 fails open via scheduled callback -> app must STILL be closed (lease released),
+    # so seeds 2 and 3 pass cleanly on the same warm connection!
+    replies = _run_requests(
+        _LeaseTest(),
+        [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, OpenRequest(seed=2, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (3, CloseRequest()),
+            (4, OpenRequest(seed=3, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (5, CloseRequest()),
+        ],
+    )
+    assert replies[0].ok is False and replies[0].failure is not None
+    assert replies[0].failure.name == "background"
+    assert replies[1].ok is True, f"seed 2 poisoned: {replies[1].error}"
+    assert replies[2].ok is True
+    assert replies[3].ok is True, f"seed 3 poisoned: {replies[3].error}"
+    assert replies[4].ok is True
+    assert leases == []
+    assert events == ["open:1", "close:1", "open:2", "close:2", "open:3", "close:3"]
+
+    # Variation 2: two hosts where host 1 opens cleanly and host 2 returns app while scheduling
+    # a failing callback -> BOTH host 2 and host 1 must close in reverse declaration order!
+    # Also verify None-returning host 2 still closes on callback error.
+    for h2_return in ("app2", None):
+        two_events: list[str] = []
+
+        class _H1(Host[str, str, str, None]):
+            def open(self, ctx: HostCtx) -> str:
+                two_events.append("open:h1")
+                return "app1"
+
+            def act(self, app: str, action: str, ctx: HostCtx) -> str:
+                return "ok"
+
+            def close(self, app: str, ctx: HostCtx) -> None:
+                two_events.append("close:h1")
+
+        class _H2(Host[Any, str, str, None]):
+            async def open(self, ctx: HostCtx) -> Any:
+                two_events.append("open:h2")
+                if ctx.bug == "raise-direct":
+                    raise RuntimeError("h2 boom")
+                asyncio.get_running_loop().call_soon(_fail)
+                return h2_return
+
+            def act(self, app: Any, action: str, ctx: HostCtx) -> str:
+                return "ok"
+
+            def close(self, app: Any, ctx: HostCtx) -> None:
+                two_events.append(f"close:h2:{app!r}")
+
+        class _TwoHostTest(Test[None, str]):
+            def info(self) -> TestInfo:
+                return TestInfo(id="two-host-cb", hosts=[])
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"h1": _H1(), "h2": _H2()}
+
+            def choices(self, w: World[None]) -> list[Choice[str]]:
+                return [Choice.exact("x")]
+
+            def act(self, w: World[None], action: str) -> None:
+                w.send("h1", action)
+
+        r_two = _run_requests(
+            _TwoHostTest(),
+            [(1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir=""))],
+        )
+        assert r_two[0].ok is False and r_two[0].failure is not None
+        assert r_two[0].failure.name == "background"
+        assert two_events == ["open:h1", "open:h2", f"close:h2:{h2_return!r}", "close:h1"]
+
+        # Direct exception in h2.open (never returned) closes ONLY h1, not h2.
+        two_events.clear()
+        r_direct = _run_requests(
+            _TwoHostTest(),
+            [(1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="", bug="raise-direct"))],
+        )
+        assert r_direct[0].ok is False
+        assert two_events == ["open:h1", "open:h2", "close:h1"]
+
+
+def test_sync_host_hooks_using_asyncio_run_and_lazy_coroutines_succeed() -> None:
+    async def _save(val: int = 1) -> int:
+        await asyncio.sleep(0)
+        return val
+
+    for mode in ("run-open", "run-act", "run-all", "unwrapped", "mixed-async-open-sync-run"):
+        log: list[str] = []
+
+        class _SyncRunHost(Host[list[int], int, int, None]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            if mode == "mixed-async-open-sync-run":
+
+                async def open(self, ctx: HostCtx) -> list[int]:
+                    await asyncio.sleep(0)
+                    return [0]
+
+            else:
+
+                def open(self, ctx: HostCtx) -> Any:
+                    if self._m in ("run-open", "run-all"):
+                        v = asyncio.run(_save(10))
+                        return [v]
+                    if self._m == "unwrapped":
+
+                        async def _open_async() -> list[int]:
+                            return [await _save(10)]
+
+                        return _open_async()
+                    return [0]
+
+            def act(self, app: list[int], action: int, ctx: HostCtx) -> Any:
+                if self._m in ("run-act", "run-all", "mixed-async-open-sync-run"):
+                    v = asyncio.run(_save(action))
+                    app[0] += v
+                    return app[0]
+                if self._m == "unwrapped":
+
+                    async def _act_async() -> int:
+                        v = await _save(action)
+                        app[0] += v
+                        return app[0]
+
+                    return _act_async()
+                app[0] += action
+                return app[0]
+
+            def settle(self, app: list[int], ctx: HostCtx) -> None:
+                if self._m == "run-all":
+                    log.append(f"settle:{asyncio.run(_save(app[0]))}")
+
+            def close(self, app: list[int], ctx: HostCtx) -> None:
+                if self._m in ("run-all", "mixed-async-open-sync-run"):
+                    log.append(f"close:{asyncio.run(_save(app[0]))}")
+
+        class _SyncRunTest(Test[None, int]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"sync-run-{self._m}", hosts=[], concurrency=2)
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"svc": _SyncRunHost(self._m)}
+
+            def choices(self, w: World[None]) -> list[Choice[int]]:
+                return [Choice.exact(1)]
+
+            def act(self, w: World[None], action: int) -> None:
+                w.send("svc", action)
+
+        sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+        replies = _run_requests(
+            _SyncRunTest(mode),
+            [
+                (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (2, ActRequest(node="main", now_ns=10, action=1)),
+                (3, ActRequest(node="main", now_ns=20, action=2, schedules=sched2)),
+                (4, ActRequest(node="main", now_ns=20, action=3, schedules=sched2)),
+                (5, SettleRequest(node="main", now_ns=30)),
+                (6, CloseRequest()),
+                # Second warm trial
+                (7, OpenRequest(seed=2, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (8, ActRequest(node="main", now_ns=10, action=5)),
+                (9, CloseRequest()),
+            ],
+        )
+        assert all(r.ok for r in replies), (
+            f"mode={mode} failed: {[(r.id, r.error) for r in replies if not r.ok]}"
+        )
+
+    # Foreign-loop Future returned by sync def hook raises deterministic DEFECT without creating Runner.
+    other_loop = asyncio.new_event_loop()
+    try:
+
+        class _ForeignFutureHost(Host[int, str, Any, None]):
+            def open(self, ctx: HostCtx) -> int:
+                return 0
+
+            def act(self, app: int, action: str, ctx: HostCtx) -> Any:
+                return other_loop.create_future()
+
+        class _ForeignFutureTest(Test[None, str]):
+            def info(self) -> TestInfo:
+                return TestInfo(id="foreign-fut", hosts=[], concurrency=2)
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"svc": _ForeignFutureHost()}
+
+            def choices(self, w: World[None]) -> list[Choice[str]]:
+                return [Choice.exact("x")]
+
+            def act(self, w: World[None], action: str) -> None:
+                w.send("svc", action)
+
+        r_foreign = _run_requests(
+            _ForeignFutureTest(),
+            [
+                (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (2, ActRequest(node="main", now_ns=10, action="x")),
+                (3, CloseRequest()),
+                (4, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (5, ActRequest(node="main", now_ns=10, action="x")),
+                (6, CloseRequest()),
+            ],
+        )
+        assert r_foreign[1].ok is False and r_foreign[1].error is not None
+        assert r_foreign[1].error.kind is ErrorKind.DEFECT
+        assert "async def" in r_foreign[1].error.message
+        assert r_foreign[4].ok is False and r_foreign[4].error is not None
+        assert r_foreign[4].error.message == r_foreign[1].error.message
+        assert r_foreign[2].ok is True and r_foreign[5].ok is True
+    finally:
+        other_loop.close()
+
+
+def test_retained_failed_background_task_fails_trial_without_gc() -> None:
+    def _fail() -> None:
+        expect_eq("background", 1, 2)
+
+    for mode in ("kept", "detached", "awaited", "release", "handled", "settle-handled"):
+
+        class _TaskHost(Host[list[asyncio.Task[Any]], str, int, None]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+                return []
+
+            async def act(
+                self, app: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+            ) -> int:
+                if ctx.seed != 1:
+                    return 1
+                done = asyncio.Event()
+
+                async def _job() -> None:
+                    try:
+                        _fail()
+                    finally:
+                        done.set()
+
+                task = asyncio.create_task(_job())
+                if self._m in ("kept", "handled", "awaited", "release", "settle-handled"):
+                    app.append(task)
+                await done.wait()
+                assert task.done()
+                if self._m == "handled":
+                    task.exception()
+                return 1
+
+            async def settle(self, app: list[asyncio.Task[Any]], ctx: HostCtx) -> None:
+                if self._m == "awaited":
+                    await asyncio.gather(*app)
+                elif self._m == "settle-handled":
+                    for t in app:
+                        try:
+                            await t
+                        except Exception:
+                            pass
+
+            def close(self, app: list[asyncio.Task[Any]], ctx: HostCtx) -> None:
+                if self._m == "release":
+                    app.clear()
+
+        class _TaskTest(Test[None, str]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"task-{self._m}", hosts=[])
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"app": _TaskHost(self._m)}
+
+            def choices(self, w: World[None]) -> list[Choice[str]]:
+                return [Choice.exact("save")]
+
+            def act(self, w: World[None], action: str) -> None:
+                w.send("app", action)
+
+        # 3 warm trials: seed 1 creates failing task, seeds 2 & 3 are clean.
+        reqs: list[tuple[int, Request]] = []
+        rid = 1
+        for seed in (1, 2, 3):
+            reqs.extend(
+                [
+                    (rid, OpenRequest(seed=seed, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                    (rid + 1, ActRequest(node="main", now_ns=2, action="save")),
+                    (rid + 2, TurnRequest(node="main", now_ns=3, timers=True)),
+                    (rid + 3, CloseRequest()),
+                ]
+            )
+            rid += 4
+
+        replies = _run_requests(_TaskTest(mode), reqs)
+        trial0 = replies[0:4]
+        trial1 = replies[4:8]
+        trial2 = replies[8:12]
+
+        # Trials 1 & 2 always pass cleanly.
+        assert all(r.ok for r in trial1), f"mode={mode} trial 1 failed: {[r.error for r in trial1 if not r.ok]}"
+        assert all(r.ok for r in trial2), f"mode={mode} trial 2 failed: {[r.error for r in trial2 if not r.ok]}"
+
+        if mode in ("handled", "settle-handled"):
+            assert all(r.ok for r in trial0), f"mode={mode} unexpectedly failed: {[r.error for r in trial0 if not r.ok]}"
+        else:
+            # Must fail BEFORE close (on act or turn), with assert:background, and close must succeed cleanly!
+            act_or_turn_failures = [r for r in (trial0[1], trial0[2]) if not r.ok]
+            assert len(act_or_turn_failures) == 1, (
+                f"mode={mode}: expected failure on act or turn before close, got "
+                f"act.ok={trial0[1].ok} turn.ok={trial0[2].ok} close.ok={trial0[3].ok}"
+            )
+            failed = act_or_turn_failures[0]
+            assert failed.error is not None and failed.error.kind is ErrorKind.ASSERT
+            assert failed.failure is not None and failed.failure.name == "background"
+            assert trial0[3].ok is True, f"mode={mode} close failed: {trial0[3].error}"
+
+    # Variation: retained failed task with NO settle/turn before close is still caught on close,
+    # and a failed task spawned in async close is also caught on close.
+    for close_mode in ("no-settle", "in-close"):
+
+        class _CloseTaskHost(Host[list[asyncio.Task[Any]], str, int, None]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+                return []
+
+            async def act(
+                self, app: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+            ) -> int:
+                if self._m == "no-settle":
+                    done = asyncio.Event()
+
+                    async def _job() -> None:
+                        try:
+                            _fail()
+                        finally:
+                            done.set()
+
+                    app.append(asyncio.create_task(_job()))
+                    await done.wait()
+                return 1
+
+            async def close(self, app: list[asyncio.Task[Any]], ctx: HostCtx) -> None:
+                if self._m == "in-close":
+                    done = asyncio.Event()
+
+                    async def _job() -> None:
+                        try:
+                            _fail()
+                        finally:
+                            done.set()
+
+                    app.append(asyncio.create_task(_job()))
+                    await done.wait()
+
+        class _CloseTaskTest(Test[None, str]):
+            def __init__(self, m: str) -> None:
+                self._m = m
+
+            def info(self) -> TestInfo:
+                return TestInfo(id=f"close-task-{self._m}", hosts=[])
+
+            def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+                return {"app": _CloseTaskHost(self._m)}
+
+            def choices(self, w: World[None]) -> list[Choice[str]]:
+                return [Choice.exact("x")]
+
+            def act(self, w: World[None], action: str) -> None:
+                w.send("app", action)
+
+        r_close = _run_requests(
+            _CloseTaskTest(close_mode),
+            [
+                (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+                (2, ActRequest(node="main", now_ns=2, action="x")),
+                (3, CloseRequest()),
+            ],
+        )
+        assert r_close[0].ok is True and r_close[1].ok is True
+        assert r_close[2].ok is False and r_close[2].failure is not None
+        assert r_close[2].failure.name == "background"
+
+    # Variation: concurrent round spawns TWO retained failed tasks -> settle reports assert:unique-id,
+    # and close still succeeds cleanly with zero unretrieved-task warnings.
+    class _MultiTaskHost(Host[list[asyncio.Task[Any]], str, int, None]):
+        def open(self, ctx: HostCtx) -> list[asyncio.Task[Any]]:
+            return []
+
+        async def act(
+            self, app: list[asyncio.Task[Any]], action: str, ctx: HostCtx
+        ) -> int:
+            done = asyncio.Event()
+
+            async def _job() -> None:
+                try:
+                    expect_eq("unique-id", 1, 2)
+                finally:
+                    done.set()
+
+            app.append(asyncio.create_task(_job()))
+            await done.wait()
+            return 1
+
+    class _MultiTaskTest(Test[None, str]):
+        def info(self) -> TestInfo:
+            return TestInfo(id="multi-task", hosts=[], concurrency=2)
+
+        def hosts(self) -> dict[str, Host[Any, Any, Any, Any]]:
+            return {"svc": _MultiTaskHost()}
+
+        def choices(self, w: World[None]) -> list[Choice[str]]:
+            return [Choice.exact("w")]
+
+        def act(self, w: World[None], action: str) -> None:
+            w.send("svc", action)
+
+    sched2 = StepSchedules(runtime=ReplaySchedule(replay=[], calls=2))
+    r_multi = _run_requests(
+        _MultiTaskTest(),
+        [
+            (1, OpenRequest(seed=1, now_ns=0, nodes=["main"], urls={}, data_dir="")),
+            (2, ActRequest(node="main", now_ns=2, action="w", schedules=sched2)),
+            (3, ActRequest(node="main", now_ns=2, action="w", schedules=sched2)),
+            (4, SettleRequest(node="main", now_ns=3)),
+            (5, CloseRequest()),
+        ],
+    )
+    assert r_multi[0].ok is True and r_multi[1].ok is True and r_multi[2].ok is True
+    assert r_multi[3].ok is False and r_multi[3].failure is not None
+    assert r_multi[3].failure.name == "unique-id"
+    assert r_multi[4].ok is True

@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass, field
-from typing import Generic, TypeVar, cast
+from typing import Any, Generic, TypeVar, cast
 
 _MASK64 = (1 << 64) - 1
 
@@ -171,8 +171,48 @@ async def _gather_started_async_round(
     return cast(list[ReplyT], list(settled))
 
 
+class _StartedAsyncRound(Generic[AppT, ActionT, ReplyT]):
+    """Awaitable returned by `Host.round` when a synchronous `act` returns an awaitable."""
+
+    __slots__ = ("prefix", "first", "app", "rest", "act_fn")
+
+    def __init__(
+        self,
+        prefix: list[ReplyT],
+        first: Awaitable[ReplyT],
+        app: AppT,
+        rest: Sequence[ActionT],
+        act_fn: Callable[[AppT, ActionT], ReplyT | Awaitable[ReplyT]],
+    ) -> None:
+        self.prefix = prefix
+        self.first = first
+        self.app = app
+        self.rest = rest
+        self.act_fn = act_fn
+
+    def __await__(self) -> Generator[Any, None, list[ReplyT]]:
+        if self.prefix:
+            return _finish_mixed_async_round(
+                self.prefix, self.first, self.app, self.rest, self.act_fn
+            ).__await__()
+        return _gather_started_async_round(
+            self.first, self.app, self.rest, self.act_fn
+        ).__await__()
+
+
 class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
-    """A local host wrapping one real app started fresh for each trial."""
+    """A local host wrapping one real app started fresh for each trial.
+
+    Event-loop ownership:
+    - Hooks declared as `async def` run on the trial's persistent `asyncio.Runner` event
+      loop, so `asyncio.get_running_loop()`, `asyncio.create_task()`, and
+      `asyncio.gather()` work directly inside them.
+    - Plain synchronous `def` hooks run outside any running event loop, so synchronous
+      code calling `asyncio.run(...)` works normally. If a plain `def` hook returns a
+      coroutine or other awaitable, tear awaits it on the trial's event loop. Hooks that
+      call `asyncio.get_running_loop()`, `asyncio.create_task()`, or `asyncio.gather()`
+      must be declared `async def`.
+    """
 
     def open(self, ctx: HostCtx) -> AppT | Awaitable[AppT]:
         """Start a fresh app instance for the trial."""
@@ -189,10 +229,10 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
     ) -> list[ReplyT] | Awaitable[list[ReplyT]]:
         """Apply a concurrent round of actions, returning one reply per action in order.
 
-        If `act` is a coroutine function (or returns an awaitable), all actions in the
-        round are launched concurrently via `async_round`. Otherwise they run
-        sequentially in order; synchronous apps opt into OS-thread concurrency via
-        `threaded_round`.
+        If `act` is an `async def` coroutine function (or a plain `def` returning an
+        awaitable), all actions in the round are launched concurrently via `async_round`.
+        Otherwise they run sequentially outside any event loop; synchronous apps opt into
+        OS-thread concurrency via `threaded_round`.
         """
         if not actions:
             return []
@@ -201,8 +241,8 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
 
         first = self.act(app, actions[0], ctx)
         if inspect.isawaitable(first):
-            return _gather_started_async_round(
-                first, app, actions[1:], lambda a, act: self.act(a, act, ctx)
+            return _StartedAsyncRound(
+                [], first, app, actions[1:], lambda a, act: self.act(a, act, ctx)
             )
 
         replies: list[ReplyT] = [first]
@@ -210,8 +250,12 @@ class Host(Generic[AppT, ActionT, ReplyT, SnapT]):
             res = self.act(app, action, ctx)
             if inspect.isawaitable(res):
                 # Mixed sync/async return from act: finish remaining on the event loop.
-                return _finish_mixed_async_round(
-                    replies, res, app, actions[len(replies) + 1 :], lambda a, act: self.act(a, act, ctx)
+                return _StartedAsyncRound(
+                    replies,
+                    res,
+                    app,
+                    actions[len(replies) + 1 :],
+                    lambda a, act: self.act(a, act, ctx),
                 )
             replies.append(res)
         return replies
