@@ -153,6 +153,8 @@ interface ConnState {
   readonly serverId?: () => string | undefined;
   readonly queue: GatedItem[];
   inflight: GatedItem | null;
+  /** When this connection last became idle after a statement completed while tracked. */
+  idleSince: number;
   /** Gated submissions seen on this connection, for the deterministic choice-point id. */
   seq: number;
   closed: boolean;
@@ -204,6 +206,7 @@ export class DbGatesCore implements HostScheduler {
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
   private readonly conns: ConnState[] = [];
   private readonly tracks = new Set<TrackedIo>();
+  private readonly connTracks = new Map<string, Set<TrackedIo>>();
   private events: DbGateEvent[] = [];
   /** Completions and waits seen since the last decision, in the order the server happened to answer. */
   private unordered: Array<{ readonly index: number; readonly event: DbGateEvent }> = [];
@@ -269,6 +272,7 @@ export class DbGatesCore implements HostScheduler {
       serverId: opts.serverId,
       queue: [],
       inflight: null,
+      idleSince: -Infinity,
       seq: 0,
       closed: false,
     };
@@ -335,6 +339,39 @@ export class DbGatesCore implements HostScheduler {
       if (tracked.done) return;
       tracked.done = true;
       this.tracks.delete(tracked);
+      this.bump();
+    };
+    promise.then(finish, finish);
+    return promise;
+  }
+
+  /**
+   * Tracks external work that may still submit statements on connection `conn` (for example `"c1"`),
+   * until `work` settles. While `conn` is open and has neither a queued/parked statement nor an
+   * in-flight statement, the gates treat it as busy and wait before taking a choice or timing out
+   * another connection's lock wait. Once `conn` has a statement parked or in flight, or closes,
+   * this work stops holding the gates.
+   */
+  trackConnection<T>(conn: string, work: PromiseLike<T>, key = `${conn}: active`): Promise<T> {
+    const promise = Promise.resolve(work);
+    if (this.tornDown || this.aborted) return promise;
+    const tracked: TrackedIo = { key, since: this.clock.now(), done: false };
+    let entries = this.connTracks.get(conn);
+    if (entries === undefined) {
+      entries = new Set();
+      this.connTracks.set(conn, entries);
+    }
+    entries.add(tracked);
+    this.bump();
+    this.kick();
+    const finish = (): void => {
+      if (tracked.done) return;
+      tracked.done = true;
+      const current = this.connTracks.get(conn);
+      if (current !== undefined) {
+        current.delete(tracked);
+        if (current.size === 0) this.connTracks.delete(conn);
+      }
       this.bump();
     };
     promise.then(finish, finish);
@@ -480,7 +517,12 @@ export class DbGatesCore implements HostScheduler {
       const out = await this.driverFor(gen);
       if (out.kind === "teardown") return teardownSettle();
       if (out.kind === "io") return { settled: false, reason: "io", pendingIo: out.pendingIo, nextTimerNs: null };
-      if (this.parkedItems().length > 0 || this.inflightStatements().length > 0 || this.tracks.size > 0) continue;
+      if (
+        this.parkedItems().length > 0 ||
+        this.inflightStatements().length > 0 ||
+        this.tracks.size > 0 ||
+        this.busyConnections().length > 0
+      ) continue;
       return { settled: true, reason: "idle", pendingIo: [], nextTimerNs: null };
     }
   }
@@ -491,6 +533,7 @@ export class DbGatesCore implements HostScheduler {
       ...this.parkedItems().map((item) => item.label),
       ...this.inflightStatements().map((item) => item.label),
       ...[...this.tracks].map((tracked) => tracked.key),
+      ...this.busyConnections().map((unit) => unit.label),
     ];
     if (pending.length > 0) return { settled: false, reason: "io", pendingIo: pending, nextTimerNs: null };
     return { settled: true, reason: "idle", pendingIo: [], nextTimerNs: null };
@@ -548,6 +591,7 @@ export class DbGatesCore implements HostScheduler {
       }
     }
     this.tracks.clear();
+    this.connTracks.clear();
     this.stallListeners.clear();
     this.abortListeners.clear();
     this.events = [];
@@ -653,6 +697,7 @@ export class DbGatesCore implements HostScheduler {
     item.waitingSince = null;
     this.stuckHeldSince = null;
     if (item.conn.inflight === item) item.conn.inflight = null;
+    if (this.connTracks.has(item.conn.name)) item.conn.idleSince = this.clock.now();
     this.completionGen++;
     // A transaction end (as the dialect sees it) or a failed statement (a deadlock rolls the
     // transaction back) can have granted every lock: no earlier "waiting" observation holds, and a
@@ -710,6 +755,7 @@ export class DbGatesCore implements HostScheduler {
       index: PSEUDO_INDEX_BASE + ++this.pseudoCount,
       queue: [],
       inflight: null,
+      idleSince: -Infinity,
       seq: 0,
       closed: false,
     };
@@ -829,7 +875,7 @@ export class DbGatesCore implements HostScheduler {
         if (out !== null) return out;
         continue;
       }
-      if (this.inflightStatements().length > 0 || this.tracks.size > 0) continue;
+      if (this.inflightStatements().length > 0 || this.tracks.size > 0 || this.busyConnections().length > 0) continue;
       return { kind: "idle" };
     }
   }
@@ -1110,7 +1156,27 @@ export class DbGatesCore implements HostScheduler {
       if (item !== null) units.push({ label: item.label, since: item.sentAt, waiting: item.waiting && !item.interrupted });
     }
     for (const tracked of this.tracks) units.push({ label: tracked.key, since: tracked.since, waiting: false });
+    for (const busy of this.busyConnections()) units.push(busy);
     return units;
+  }
+
+  private connByName(name: string): ConnState | undefined {
+    for (const conn of this.conns) if (conn.name === name) return conn;
+    return undefined;
+  }
+
+  private busyConnections(): Array<{ readonly label: string; readonly since: number; readonly waiting: boolean }> {
+    if (this.connTracks.size === 0) return [];
+    const busy: Array<{ label: string; since: number; waiting: boolean }> = [];
+    for (const [name, entries] of this.connTracks) {
+      const conn = this.connByName(name);
+      if (conn !== undefined && (conn.closed || conn.inflight !== null || conn.queue.length > 0)) continue;
+      const idleSince = conn === undefined ? -Infinity : conn.idleSince;
+      for (const tracked of entries) {
+        busy.push({ label: tracked.key, since: Math.max(tracked.since, idleSince), waiting: false });
+      }
+    }
+    return busy;
   }
 
   private inflightStatements(): GatedItem[] {
